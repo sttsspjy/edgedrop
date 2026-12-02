@@ -1,0 +1,4 @@
+﻿# Link with Rust's bundled MinGW linker (it does not inject MinGW's default manifest,
+# which would clash with ours). WinLibs is only needed for dlltool/as.
+[target.x86_64-pc-windows-gnu]
+rustflags = ["-C", "link-self-contained=yes"]

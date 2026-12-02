@@ -1,0 +1,298 @@
+//! Receiving side: no prompt. Files from a paired device go straight into the receive folder.
+
+use std::collections::HashMap;
+use std::fs::{self, File, OpenOptions};
+use std::io::{BufWriter, Write};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use crate::proto::{KIND_DIR, KIND_FILE, M_ACCEPT, M_CANCEL, M_DATA, M_DONE, M_DONE_OK, M_FILE, M_REJECT, Rd, Session, W};
+use crate::state::{self, Flash, Incoming, st};
+use crate::util::{GB, Key, R, err};
+use crate::{log, win};
+
+const MAX_ENTRIES: u32 = 200_000;
+const PART: &str = ".edgedrop-part";
+
+pub fn receive(mut sess: Session, from: Key, offer: &[u8]) -> R<()> {
+    crate::win::thread_full_speed();
+    let mut r = Rd::new(&offer[1..]);
+    let (count, total, largest) = (r.u32()?, r.u64()?, r.u64()?);
+    let (dir, limit, from_name) = {
+        let g = st();
+        let name = g.cfg.peer(&from).map(|p| p.label().to_string()).unwrap_or_default();
+        (PathBuf::from(&g.cfg.receive_dir), g.cfg.max_file_gb * GB, name)
+    };
+
+    let reject = |sess: &mut Session, why: &str| -> R<()> {
+        log!("rejected offer from {from_name}: {why}");
+        sess.send(&W::new(M_REJECT).str(why).0)?;
+        Err(why.to_string())
+    };
+    if largest > limit {
+        return reject(&mut sess, &format!("larger than {} GB", limit / GB));
+    }
+    if count == 0 || count > MAX_ENTRIES {
+        return reject(&mut sess, "too many files");
+    }
+    if fs::create_dir_all(&dir).is_err() {
+        return reject(&mut sess, "receive folder unavailable");
+    }
+    if let Some(free) = win::disk_free(&dir) {
+        if total.saturating_add(64 * 1024 * 1024) > free {
+            return reject(&mut sess, "receiver disk is full");
+        }
+    }
+    sess.send(&[M_ACCEPT])?;
+    let _ = sess.stream.set_read_timeout(Some(Duration::from_secs(60)));
+
+    let id = {
+        let mut g = st();
+        let id = g.next_incoming;
+        g.next_incoming += 1;
+        g.incoming.insert(id, Incoming { from, done: 0, total });
+        id
+    };
+    state::notify();
+
+    let mut last = Instant::now();
+    let mut progress = |done: u64| {
+        if last.elapsed() >= Duration::from_millis(120) {
+            last = Instant::now();
+            if let Some(i) = st().incoming.get_mut(&id) {
+                i.done = done;
+            }
+            state::notify();
+        }
+    };
+    let res = receive_files(&mut sess, &dir, count, total, limit, &mut progress);
+
+    let mut g = st();
+    g.incoming.remove(&id);
+    match &res {
+        Ok(first) => {
+            log!("received {count} item(s), {total} bytes from {from_name}");
+            if let Some(p) = first {
+                g.last_received = Some((p.clone(), from_name, Instant::now()));
+            }
+            g.flash(Flash::Good, 1500);
+        }
+        Err(e) => {
+            log!("receive from {from_name} failed: {e}");
+            g.flash(Flash::Bad, 2500);
+        }
+    }
+    drop(g);
+    state::notify();
+    res.map(|_| ())
+}
+
+/// Deletes the paths it holds unless disarmed (partial files after an error).
+struct Cleanup(Vec<PathBuf>);
+impl Drop for Cleanup {
+    fn drop(&mut self) {
+        for p in &self.0 {
+            let _ = fs::remove_file(p);
+        }
+    }
+}
+
+pub fn receive_files(
+    sess: &mut Session,
+    dir: &Path,
+    count: u32,
+    total: u64,
+    limit: u64,
+    progress: &mut dyn FnMut(u64),
+) -> R<Option<PathBuf>> {
+    let mut tops: HashMap<String, String> = HashMap::new();
+    let mut first: Option<PathBuf> = None;
+    let mut received = 0u64;
+    let mut seen = 0u32;
+    loop {
+        let msg = sess.recv()?;
+        match msg[0] {
+            M_FILE => {
+                let mut r = Rd::new(&msg[1..]);
+                let (kind, rel, size) = (r.u8()?, r.str()?, r.u64()?);
+                seen += 1;
+                if seen > count {
+                    return Err("sender sent more entries than offered".into());
+                }
+                let comps = sanitize(&rel)?;
+                let single_file = comps.len() == 1 && kind == KIND_FILE;
+                let top = map_top(dir, &mut tops, &comps[0], single_file)?;
+                let mut dest = dir.join(&top);
+                for c in &comps[1..] {
+                    dest.push(c);
+                }
+                if first.is_none() {
+                    first = Some(dir.join(&top));
+                }
+                match kind {
+                    KIND_DIR => fs::create_dir_all(&dest).map_err(err)?,
+                    KIND_FILE => {
+                        if size > limit || received.saturating_add(size) > total {
+                            return Err("file larger than offered".into());
+                        }
+                        received += write_file(sess, &dest, size, single_file, received, progress)?;
+                    }
+                    _ => return Err("unknown entry kind".into()),
+                }
+            }
+            M_DONE => {
+                sess.send(&[M_DONE_OK])?;
+                progress(received);
+                return Ok(first);
+            }
+            M_CANCEL => return Err("Cancelled by sender".into()),
+            _ => return Err("protocol error".into()),
+        }
+    }
+}
+
+fn write_file(
+    sess: &mut Session,
+    dest: &Path,
+    size: u64,
+    reserved: bool,
+    base: u64,
+    progress: &mut dyn FnMut(u64),
+) -> R<u64> {
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent).map_err(err)?;
+    }
+    let mut part = dest.as_os_str().to_owned();
+    part.push(PART);
+    let part = PathBuf::from(part);
+    // A single top-level file was reserved as an empty placeholder by map_top; remove it on failure too.
+    let mut cleanup = Cleanup(if reserved { vec![part.clone(), dest.to_path_buf()] } else { vec![part.clone()] });
+
+    let _ = fs::remove_file(&part);
+    let f = OpenOptions::new().write(true).create_new(true).open(&part).map_err(err)?;
+    let _ = f.set_len(size); // preallocate: less fragmentation, early "disk full"
+    let mut w = BufWriter::with_capacity(1 << 20, f);
+    let mut got = 0u64;
+    while got < size {
+        let msg = sess.recv()?;
+        match msg[0] {
+            M_DATA => {
+                let data = &msg[1..];
+                if got + data.len() as u64 > size {
+                    return Err("sender sent more data than announced".into());
+                }
+                w.write_all(data).map_err(err)?;
+                got += data.len() as u64;
+                progress(base + got);
+            }
+            M_CANCEL => return Err("Cancelled by sender".into()),
+            _ => return Err("protocol error".into()),
+        }
+    }
+    let f: File = w.into_inner().map_err(|e| e.to_string())?;
+    drop(f);
+    fs::rename(&part, dest).map_err(err)?;
+    cleanup.0.clear();
+    Ok(got)
+}
+
+/// Pick a free name for a top-level item ("photo (1).jpg", "Folder (2)") and reserve it
+/// atomically, so concurrent transfers never overwrite each other or existing files.
+fn map_top(dir: &Path, tops: &mut HashMap<String, String>, name: &str, file: bool) -> R<String> {
+    if let Some(m) = tops.get(name) {
+        return Ok(m.clone());
+    }
+    let (stem, ext) = match name.rfind('.') {
+        Some(i) if file && i > 0 => (&name[..i], &name[i..]),
+        _ => (name, ""),
+    };
+    for n in 0..10_000 {
+        let cand = if n == 0 { name.to_string() } else { format!("{stem} ({n}){ext}") };
+        let p = dir.join(&cand);
+        let res = if file { OpenOptions::new().write(true).create_new(true).open(&p).map(|_| ()) } else { fs::create_dir(&p) };
+        match res {
+            Ok(()) => {
+                tops.insert(name.to_string(), cand.clone());
+                return Ok(cand);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+    Err("no free file name".into())
+}
+
+/// Turn a sender-supplied relative path into safe Windows path components.
+/// Never allows absolute paths, drive letters, "..", alternate data streams or device names.
+pub fn sanitize(rel: &str) -> R<Vec<String>> {
+    if rel.is_empty() || rel.len() > 4096 {
+        return Err("bad path".into());
+    }
+    let parts: Vec<&str> = rel.split('/').collect();
+    if parts.len() > 64 {
+        return Err("path too deep".into());
+    }
+    let mut out = Vec::with_capacity(parts.len());
+    for c in parts {
+        if c.is_empty() || c == "." || c == ".." {
+            return Err("bad path".into());
+        }
+        let mut s: String =
+            c.chars().map(|ch| if (ch as u32) < 32 || "<>:\"/\\|?*".contains(ch) { '_' } else { ch }).collect();
+        while s.ends_with('.') || s.ends_with(' ') {
+            s.pop();
+        }
+        if s.is_empty() {
+            s = "_".into();
+        }
+        let base = s.split('.').next().unwrap_or("").trim_end().to_ascii_uppercase();
+        let reserved = matches!(base.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$")
+            || ((base.starts_with("COM") || base.starts_with("LPT"))
+                && base.chars().count() == 4
+                && base.chars().nth(3).is_some_and(|d| d.is_ascii_digit() || "¹²³".contains(d)));
+        if reserved {
+            s.insert(0, '_');
+        }
+        if s.chars().count() > 200 {
+            s = s.chars().take(200).collect();
+        }
+        out.push(s);
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_blocks_escapes() {
+        assert!(sanitize("../x").is_err());
+        assert!(sanitize("a/../../x").is_err());
+        assert!(sanitize("").is_err());
+        assert!(sanitize("a//b").is_err());
+        assert_eq!(sanitize("C:\\Windows\\x").unwrap(), vec!["C__Windows_x"]);
+        assert_eq!(sanitize("file.txt:stream").unwrap(), vec!["file.txt_stream"]);
+        assert_eq!(sanitize("con.txt").unwrap(), vec!["_con.txt"]);
+        assert_eq!(sanitize("COM1").unwrap(), vec!["_COM1"]);
+        assert_eq!(sanitize("COMPUTER.txt").unwrap(), vec!["COMPUTER.txt"]);
+        assert_eq!(sanitize("trail. ").unwrap(), vec!["trail"]);
+        assert_eq!(sanitize("Photos/2024/a.jpg").unwrap(), vec!["Photos", "2024", "a.jpg"]);
+    }
+
+    #[test]
+    fn top_level_names_never_collide() {
+        let dir = std::env::temp_dir().join(format!("edgedrop-test-{}", crate::util::hex(&crate::util::random::<6>())));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("a.jpg"), b"existing").unwrap();
+        let mut tops = HashMap::new();
+        assert_eq!(map_top(&dir, &mut tops, "a.jpg", true).unwrap(), "a (1).jpg");
+        let mut tops2 = HashMap::new();
+        assert_eq!(map_top(&dir, &mut tops2, "a.jpg", true).unwrap(), "a (2).jpg");
+        assert_eq!(map_top(&dir, &mut tops, "Folder", false).unwrap(), "Folder");
+        assert_eq!(map_top(&dir, &mut tops, "Folder", false).unwrap(), "Folder", "same transfer reuses its mapping");
+        assert_eq!(map_top(&dir, &mut tops2, "Folder", false).unwrap(), "Folder (1)");
+        assert_eq!(fs::read(dir.join("a.jpg")).unwrap(), b"existing");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+}
