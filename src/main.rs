@@ -21,8 +21,10 @@ use std::sync::atomic::AtomicBool;
 fn main() {
     util::init_log();
     let args: Vec<String> = std::env::args().collect();
-    if args.get(1).map(String::as_str) == Some("--send") {
-        std::process::exit(cli_send(&args[2..]));
+    match args.get(1).map(String::as_str) {
+        Some("--send") => std::process::exit(cli_send(&args[2..])),
+        Some("--ping") => std::process::exit(cli_ping(args.get(2).map(String::as_str).unwrap_or(""))),
+        _ => {}
     }
 
     // One instance per data folder (EDGEDROP_HOME lets a second test instance run).
@@ -53,6 +55,35 @@ fn main() {
     log!("quit");
 }
 
+fn cli_load(target: &str) -> util::R<util::Key> {
+    if !config::config_path().exists() {
+        return Err("EdgeDrop has not been set up on this PC yet".into());
+    }
+    let (cfg, sk, _) = config::load_or_create()?;
+    state::init(cfg, sk);
+    let g = state::st();
+    let t = target.to_lowercase();
+    g.cfg
+        .active_peers()
+        .find(|p| p.label().to_lowercase() == t || p.name.to_lowercase() == t || p.pubkey.starts_with(&t))
+        .and_then(|p| p.key())
+        .ok_or_else(|| format!("no paired device called \"{target}\""))
+}
+
+/// `edgedrop.exe --ping <device name>`: checks the connection, sends no files.
+/// Prints and logs the result; exit code 0 if the device answered.
+fn cli_ping(target: &str) -> i32 {
+    let started = std::time::Instant::now();
+    let res = cli_load(target).and_then(|pk| net::ping(&pk));
+    let msg = match &res {
+        Ok(()) => format!("ping {target}: OK in {} ms", started.elapsed().as_millis()),
+        Err(e) => format!("ping {target}: FAILED: {e}"),
+    };
+    log!("cli: {msg}");
+    println!("{msg}");
+    if res.is_ok() { 0 } else { 1 }
+}
+
 /// `edgedrop.exe --send <device name> <file or folder>...`
 /// Sends without the UI (handy for scripts or an Explorer "Send to" shortcut). Exit code 0 on success.
 fn cli_send(args: &[String]) -> i32 {
@@ -61,20 +92,7 @@ fn cli_send(args: &[String]) -> i32 {
         if paths.is_empty() {
             return Err("no files given".into());
         }
-        if !config::config_path().exists() {
-            return Err("EdgeDrop has not been set up on this PC yet".into());
-        }
-        let (cfg, sk, _) = config::load_or_create()?;
-        state::init(cfg, sk);
-        let pk = {
-            let g = state::st();
-            let t = target.to_lowercase();
-            g.cfg
-                .active_peers()
-                .find(|p| p.label().to_lowercase() == t || p.name.to_lowercase() == t || p.pubkey.starts_with(&t))
-                .and_then(|p| p.key())
-                .ok_or_else(|| format!("no paired device called \"{target}\""))?
-        };
+        let pk = cli_load(target)?;
         let entries = send::collect(&paths.iter().map(PathBuf::from).collect::<Vec<_>>())?;
         let limit = state::st().cfg.max_file_gb * util::GB;
         if entries.iter().any(|e| e.size > limit) {

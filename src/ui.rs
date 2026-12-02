@@ -465,6 +465,21 @@ fn drag_at(pt: &POINTL) -> DROPEFFECT {
     if on_peer && has_files { DROPEFFECT_COPY } else { DROPEFFECT_NONE }
 }
 
+/// Start sending `paths` to the device on tile `i`. Returns true if a send was started.
+///
+/// The tile is copied out first so the state lock is released before `start_send`, which
+/// takes the lock itself (holding it across that call deadlocked the UI thread on every drop).
+fn drop_on_tile(i: usize, paths: Vec<PathBuf>) -> bool {
+    let tile = tiles(&st())[i].clone();
+    let Tile::Peer(k, name) = tile else { return false };
+    if paths.is_empty() {
+        return false;
+    }
+    log!("drop: {} item(s) -> {name}", paths.len());
+    send::start_send(k, paths);
+    true
+}
+
 #[implement(IDropTarget)]
 struct StripDrop;
 
@@ -504,14 +519,9 @@ impl IDropTarget_Impl for StripDrop_Impl {
         });
         let mut result = DROPEFFECT_NONE;
         if let (Some(Hit::Tile(i)), Some(obj)) = (hit, data.as_ref()) {
-            if let Tile::Peer(k, name) = &tiles(&st())[i] {
-                let paths = dropped_paths(obj);
-                if !paths.is_empty() && e == DROPEFFECT_COPY {
-                    log!("drop: {} item(s) -> {name}", paths.len());
-                    send::start_send(*k, paths);
-                    result = DROPEFFECT_COPY;
-                    ui(|u| u.hold_until = Instant::now() + Duration::from_millis(1500));
-                }
+            if e == DROPEFFECT_COPY && drop_on_tile(i, dropped_paths(obj)) {
+                result = DROPEFFECT_COPY;
+                ui(|u| u.hold_until = Instant::now() + Duration::from_millis(1500));
             }
         }
         unsafe { *effect = result };
@@ -1025,4 +1035,52 @@ pub fn run(first_run: bool) -> R<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{Config, Peer};
+    use crate::util::{generate_secret, hex, public_from_secret, random};
+
+    #[test]
+    fn dropping_on_a_tile_does_not_deadlock() {
+        let home = std::env::temp_dir().join(format!("edgedrop-ui-{}", hex(&random::<6>())));
+        // Keep this test's log lines out of the real %APPDATA%\EdgeDrop.
+        unsafe { std::env::set_var("EDGEDROP_HOME", &home) };
+        let peer = public_from_secret(&generate_secret());
+        let cfg = Config {
+            device_name: "PC".into(),
+            name_updated_at: 1,
+            port: 1,
+            receive_dir: home.to_string_lossy().into_owned(),
+            edge: Edge::Right,
+            strip_pos: 0.5,
+            max_file_gb: 20,
+            secret_key: String::new(),
+            public_key: String::new(),
+            peers: vec![Peer {
+                pubkey: hex(&peer),
+                name: "Laptop".into(),
+                alias: None,
+                addr: Some("127.0.0.1".into()),
+                port: 1,
+                updated_at: 1,
+                removed: false,
+            }],
+        };
+        state::init(cfg, generate_secret());
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(drop_on_tile(0, vec![PathBuf::from("Z:\\edgedrop-missing-file")]));
+        });
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(5)),
+            Ok(true),
+            "drop_on_tile hung: the state lock must not be held across start_send"
+        );
+        assert!(!drop_on_tile(1, vec![PathBuf::from("x")]), "tile 1 is the Pair tile, not a device");
+        let _ = std::fs::remove_dir_all(&home);
+    }
 }

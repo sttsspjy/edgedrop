@@ -48,8 +48,9 @@ fn accept_loop(tl: TcpListener) {
             continue; // dropped
         }
         spawn("conn", move || {
+            let from = s.peer_addr().map(|a| a.to_string()).unwrap_or_default();
             if let Err(e) = handle_conn(s) {
-                log!("incoming: {e}");
+                log!("incoming from {from}: {e}");
             }
             CONNS.fetch_sub(1, Ordering::SeqCst);
         });
@@ -210,12 +211,16 @@ pub fn connect_peer(pk: &Key) -> R<Session> {
         Ok(sess)
     };
     if let Some(ip) = addr {
-        if let Ok(sess) = try_at(SocketAddr::new(ip, port), Duration::from_millis(800)) {
-            return Ok(sess);
+        match try_at(SocketAddr::new(ip, port), Duration::from_millis(800)) {
+            Ok(sess) => return Ok(sess),
+            Err(e) => log!("connect {ip}:{port} failed: {e}"),
         }
     }
-    let sa = find_peer(&sk, pk, port).ok_or("Offline")?;
-    try_at(sa, Duration::from_secs(3)).map_err(|_| "Offline".to_string())
+    let sa = find_peer(&sk, pk, port).ok_or("Offline (not found on the network)")?;
+    try_at(sa, Duration::from_secs(3)).map_err(|e| {
+        log!("connect {sa} (found) failed: {e}");
+        format!("Offline ({e})")
+    })
 }
 
 // ---------- roster: every device of the owner learns about the others ----------
