@@ -338,7 +338,7 @@ mod tests {
             let mut r = Rd::new(&offer[1..]);
             let (count, total, _largest) = (r.u32().unwrap(), r.u64().unwrap(), r.u64().unwrap());
             sess.send(&[M_ACCEPT]).unwrap();
-            crate::recv::receive_files(&mut sess, &dst2, count, total, 20 * GB, &mut |_| {}).unwrap()
+            crate::recv::receive_files(&mut sess, &dst2, count, total, 20 * GB, false, &mut |_| {}).unwrap()
         });
 
         let entries = collect(&[src.join("Album"), src.join("note.txt")]).unwrap();

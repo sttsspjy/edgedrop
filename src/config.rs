@@ -8,7 +8,16 @@ use serde::{Deserialize, Serialize};
 use crate::util::{self, DEFAULT_PORT, Key, R, err, hex, now_ms, unhex, unhex32};
 use crate::win;
 
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+/// Whose device a pairing is. Your own devices share their device lists and updates with
+/// each other; a device of someone else only ever talks to the one device it was paired with.
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum PeerKind {
+    #[default]
+    Own,
+    Person,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
 pub struct Peer {
     pub pubkey: String,
     pub name: String,
@@ -26,6 +35,14 @@ pub struct Peer {
     /// EdgeDrop version it reported the last time it connected.
     #[serde(default)]
     pub version: Option<String>,
+    #[serde(default)]
+    pub kind: PeerKind,
+    /// The pairing stops working at this time (ms since 1970). 0 = never.
+    #[serde(default)]
+    pub expires_at: u64,
+    /// Where it said it can be reached from the internet ("1.2.3.4:5678", "[2001:db8::1]:47819").
+    #[serde(default)]
+    pub addrs: Vec<String>,
 }
 
 impl Peer {
@@ -34,6 +51,12 @@ impl Peer {
     }
     pub fn label(&self) -> &str {
         self.alias.as_deref().filter(|s| !s.trim().is_empty()).unwrap_or(&self.name)
+    }
+    pub fn expired(&self) -> bool {
+        self.expires_at != 0 && now_ms() >= self.expires_at
+    }
+    pub fn is_own(&self) -> bool {
+        self.kind == PeerKind::Own
     }
 }
 
@@ -135,6 +158,16 @@ pub struct Config {
     pub update_source: Option<String>,
     #[serde(default)]
     pub last_update_check: u64,
+    /// Reachable over the internet: ask the router to forward a port, publish where this PC
+    /// can be reached (encrypted, for paired devices only) and look paired devices up there.
+    #[serde(default)]
+    pub internet: bool,
+    /// Port asked for on the router. Picked at random the first time (0 = not yet).
+    #[serde(default)]
+    pub public_port: u16,
+    /// DHT nodes that answered last time, so finding the DHT rarely needs its bootstrap servers.
+    #[serde(default)]
+    pub dht_nodes: Vec<String>,
 }
 
 impl Default for Config {
@@ -162,6 +195,9 @@ impl Default for Config {
             peer_updates: true,
             update_source: None,
             last_update_check: 0,
+            internet: false,
+            public_port: 0,
+            dht_nodes: Vec::new(),
         }
     }
 }
@@ -179,8 +215,13 @@ impl Config {
         let h = hex(k);
         self.peers.iter_mut().find(|p| p.pubkey == h)
     }
+    /// Paired, not unpaired and not expired: allowed to connect.
     pub fn is_trusted(&self, k: &Key) -> bool {
-        self.peer(k).is_some_and(|p| !p.removed)
+        self.peer(k).is_some_and(|p| !p.removed && !p.expired())
+    }
+    /// One of this user's own devices (shares device lists and updates).
+    pub fn is_own(&self, k: &Key) -> bool {
+        self.peer(k).is_some_and(|p| !p.removed && p.is_own())
     }
     /// Find a paired device by its label, its own name, or the start of its key.
     pub fn find_peer(&self, query: &str) -> Option<&Peer> {
@@ -264,6 +305,21 @@ mod tests {
         assert_eq!(c.strip_style, StripStyle::Visible);
         assert_eq!(c.peers[0].last_seen, 0);
         assert!(c.peers[0].version.is_none());
+        assert_eq!(c.peers[0].kind, PeerKind::Own);
+        assert_eq!(c.peers[0].expires_at, 0);
+        assert!(!c.internet);
+    }
+
+    #[test]
+    fn expired_pairings_are_not_trusted() {
+        let mut c = Config::default();
+        let k = [7u8; 32];
+        c.peers.push(Peer { pubkey: hex(&k), name: "Friend".into(), kind: PeerKind::Person, ..Default::default() });
+        assert!(c.is_trusted(&k) && !c.is_own(&k));
+        c.peers[0].expires_at = now_ms() + 60_000;
+        assert!(c.is_trusted(&k));
+        c.peers[0].expires_at = now_ms() - 1;
+        assert!(!c.is_trusted(&k));
     }
 
     #[test]
@@ -273,12 +329,9 @@ mod tests {
             pubkey: "0123456789abcdef".repeat(4),
             name: "LAPTOP-7".into(),
             alias: Some("Laptop".into()),
-            addr: None,
             port: 1,
             updated_at: 1,
-            removed: false,
-            last_seen: 0,
-            version: None,
+            ..Default::default()
         });
         assert!(c.find_peer("laptop").is_some());
         assert!(c.find_peer("LAPTOP-7").is_some());
