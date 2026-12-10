@@ -1,14 +1,15 @@
 //! Thin safe wrappers over the Win32 calls the non-UI code needs.
 
-use std::net::Ipv4Addr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::Path;
 
 use windows::Win32::Foundation::{ERROR_BUFFER_OVERFLOW, ERROR_SUCCESS, GetLastError, ERROR_ALREADY_EXISTS, HLOCAL, LocalFree};
 use windows::Win32::NetworkManagement::IpHelper::{
-    GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER, GAA_FLAG_SKIP_MULTICAST, GetAdaptersAddresses, IP_ADAPTER_ADDRESSES_LH,
+    GAA_FLAG_INCLUDE_GATEWAYS, GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER, GAA_FLAG_SKIP_MULTICAST, GetAdaptersAddresses,
+    IP_ADAPTER_ADDRESSES_LH, NotifyAddrChange,
 };
 use windows::Win32::NetworkManagement::Ndis::IfOperStatusUp;
-use windows::Win32::Networking::WinSock::{AF_INET, SOCKADDR_IN};
+use windows::Win32::Networking::WinSock::{AF_INET, AF_INET6, AF_UNSPEC, SOCKADDR, SOCKADDR_IN, SOCKADDR_IN6};
 use windows::Win32::Security::Cryptography::{
     CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptProtectData, CryptUnprotectData,
 };
@@ -265,22 +266,49 @@ pub fn trim_memory() {
     }
 }
 
-/// Directed broadcast address of every IPv4 interface that is up, plus 255.255.255.255.
-pub fn broadcast_addrs() -> Vec<Ipv4Addr> {
-    let mut out = vec![Ipv4Addr::BROADCAST];
-    let flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
+/// One IPv4 interface that is up: its address, prefix length and default gateway (if any).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Iface {
+    pub ip: Ipv4Addr,
+    pub prefix: u8,
+    pub gateway: Option<Ipv4Addr>,
+}
+
+/// What the network adapters that are up currently have: IPv4 interfaces, and global IPv6
+/// addresses (stable ones first, temporary "privacy" ones after them).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Addrs {
+    pub v4: Vec<Iface>,
+    pub v6: Vec<Ipv6Addr>,
+}
+
+unsafe fn sockaddr_ip(sa: *const SOCKADDR) -> Option<IpAddr> {
+    unsafe {
+        if sa.is_null() {
+            return None;
+        }
+        if (*sa).sa_family == AF_INET {
+            let sin = &*(sa as *const SOCKADDR_IN);
+            Some(IpAddr::V4(Ipv4Addr::from(sin.sin_addr.S_un.S_addr.to_ne_bytes())))
+        } else if (*sa).sa_family == AF_INET6 {
+            let sin6 = &*(sa as *const SOCKADDR_IN6);
+            Some(IpAddr::V6(Ipv6Addr::from(sin6.sin6_addr.u.Byte)))
+        } else {
+            None
+        }
+    }
+}
+
+pub fn local_addrs() -> Addrs {
+    let mut out = Addrs::default();
+    let mut temp_v6 = Vec::new();
+    let flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER | GAA_FLAG_INCLUDE_GATEWAYS;
     let mut size: u32 = 16 * 1024;
     let mut buf: Vec<u64> = Vec::new(); // u64 for alignment
     unsafe {
         for _ in 0..3 {
             buf.resize((size as usize).div_ceil(8), 0);
-            let r = GetAdaptersAddresses(
-                AF_INET.0 as u32,
-                flags,
-                None,
-                Some(buf.as_mut_ptr() as *mut IP_ADAPTER_ADDRESSES_LH),
-                &mut size,
-            );
+            let r = GetAdaptersAddresses(AF_UNSPEC.0 as u32, flags, None, Some(buf.as_mut_ptr() as *mut IP_ADAPTER_ADDRESSES_LH), &mut size);
             if r == ERROR_BUFFER_OVERFLOW.0 {
                 continue;
             }
@@ -290,23 +318,28 @@ pub fn broadcast_addrs() -> Vec<Ipv4Addr> {
             let mut a = buf.as_ptr() as *const IP_ADAPTER_ADDRESSES_LH;
             while !a.is_null() {
                 let ad = &*a;
-                // 24 = IF_TYPE_SOFTWARE_LOOPBACK
-                if ad.OperStatus == IfOperStatusUp && ad.IfType != 24 {
+                // 24 = IF_TYPE_SOFTWARE_LOOPBACK, 131 = IF_TYPE_TUNNEL (Teredo, 6to4...)
+                if ad.OperStatus == IfOperStatusUp && ad.IfType != 24 && ad.IfType != 131 {
+                    let mut gateway = None;
+                    let mut g = ad.FirstGatewayAddress;
+                    while !g.is_null() {
+                        if let Some(IpAddr::V4(ip)) = sockaddr_ip((*g).Address.lpSockaddr) {
+                            gateway.get_or_insert(ip);
+                        }
+                        g = (*g).Next;
+                    }
                     let mut u = ad.FirstUnicastAddress;
                     while !u.is_null() {
                         let ua = &*u;
-                        let sa = ua.Address.lpSockaddr;
-                        if !sa.is_null() && (*sa).sa_family == AF_INET {
-                            let sin = &*(sa as *const SOCKADDR_IN);
-                            let ip = Ipv4Addr::from(sin.sin_addr.S_un.S_addr.to_ne_bytes());
-                            let plen = ua.OnLinkPrefixLength.min(32) as u32;
-                            if !ip.is_link_local() && plen > 0 && plen < 31 {
-                                let mask: u32 = if plen == 0 { 0 } else { u32::MAX << (32 - plen) };
-                                let b = Ipv4Addr::from(u32::from(ip) | !mask);
-                                if !out.contains(&b) {
-                                    out.push(b);
-                                }
+                        match sockaddr_ip(ua.Address.lpSockaddr) {
+                            Some(IpAddr::V4(ip)) if !ip.is_link_local() && !ip.is_loopback() => {
+                                out.v4.push(Iface { ip, prefix: ua.OnLinkPrefixLength.min(32), gateway });
                             }
+                            // DadState 4 = preferred (usable); SuffixOrigin 4 = random (temporary address).
+                            Some(IpAddr::V6(ip)) if crate::util::is_global_v6(&ip) && ua.DadState.0 == 4 => {
+                                if ua.SuffixOrigin.0 == 4 { temp_v6.push(ip) } else { out.v6.push(ip) }
+                            }
+                            _ => {}
                         }
                         u = ua.Next;
                     }
@@ -316,5 +349,34 @@ pub fn broadcast_addrs() -> Vec<Ipv4Addr> {
             break;
         }
     }
+    out.v6.extend(temp_v6);
+    out.v6.dedup();
     out
+}
+
+/// Directed broadcast address of every IPv4 interface that is up, plus 255.255.255.255.
+pub fn broadcast_addrs() -> Vec<Ipv4Addr> {
+    let mut out = vec![Ipv4Addr::BROADCAST];
+    for i in local_addrs().v4 {
+        let plen = i.prefix as u32;
+        if plen > 0 && plen < 31 {
+            let mask: u32 = u32::MAX << (32 - plen);
+            let b = Ipv4Addr::from(u32::from(i.ip) | !mask);
+            if !out.contains(&b) {
+                out.push(b);
+            }
+        }
+    }
+    out
+}
+
+/// Blocks until an IP address of this PC changes (joined another network, woke up, ...).
+/// Costs nothing while it waits.
+pub fn wait_for_address_change() {
+    unsafe {
+        if NotifyAddrChange(std::ptr::null_mut(), std::ptr::null()) != ERROR_SUCCESS.0 {
+            // Not available: fall back to a slow poll so callers still loop sensibly.
+            std::thread::sleep(std::time::Duration::from_secs(600));
+        }
+    }
 }

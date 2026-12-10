@@ -131,6 +131,35 @@ pub fn generate_secret() -> Key {
     random::<32>()
 }
 
+/// A globally routable IPv6 unicast address (2000::/3, minus documentation and Teredo).
+pub fn is_global_v6(ip: &std::net::Ipv6Addr) -> bool {
+    let s = ip.segments();
+    (s[0] & 0xe000) == 0x2000 && !(s[0] == 0x2001 && s[1] == 0x0db8) && !(s[0] == 0x2001 && s[1] == 0)
+}
+
+/// An address on the public internet: not private, not carrier-grade NAT (100.64/10), not
+/// loopback, link-local, multicast, documentation or otherwise reserved.
+pub fn is_public_ip(ip: &std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            let o = v4.octets();
+            !(v4.is_private()
+                || v4.is_loopback()
+                || v4.is_link_local()
+                || v4.is_broadcast()
+                || v4.is_documentation()
+                || v4.is_unspecified()
+                || v4.is_multicast()
+                || o[0] == 0
+                || o[0] >= 240
+                || (o[0] == 100 && (o[1] & 0xc0) == 64)
+                || (o[0] == 192 && o[1] == 0 && o[2] == 0)
+                || (o[0] == 198 && (o[1] & 0xfe) == 18))
+        }
+        std::net::IpAddr::V6(v6) => is_global_v6(v6),
+    }
+}
+
 /// Constant-time comparison (cheap insurance for MAC checks).
 pub fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
@@ -235,6 +264,16 @@ mod tests {
         assert_eq!(fmt_ago(5 * 60_000), "5 min ago");
         assert_eq!(fmt_ago(3 * 3_600_000), "3 h ago");
         assert_eq!(fmt_ago(3 * 86_400_000), "3 days ago");
+    }
+
+    #[test]
+    fn public_addresses() {
+        let p = |s: &str| is_public_ip(&s.parse().unwrap());
+        assert!(p("8.8.8.8") && p("2a00:1450::1"));
+        for s in ["10.1.2.3", "192.168.0.1", "172.16.5.5", "100.64.0.1", "100.127.255.1", "127.0.0.1", "169.254.1.1", "0.1.2.3", "255.255.255.255", "224.0.0.1", "198.18.0.1", "fe80::1", "fd00::1", "2001:db8::1", "::1"] {
+            assert!(!p(s), "{s} is not public");
+        }
+        assert!(p("100.128.0.1"), "just outside 100.64/10");
     }
 
     #[test]

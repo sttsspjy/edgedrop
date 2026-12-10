@@ -1,5 +1,37 @@
 # Changelog
 
+## 0.3.0
+
+### Over the internet, and with other people
+- **Invite codes**: pair two PCs that aren't on the same network. One PC makes a code like
+  `7KQM-X3WD-9PLA-HN2T`, and the other side types it in (read it out on a call or paste it in
+  a chat). The code keys the handshake (Noise XXpsk0): without it, nothing is answered. A code
+  works once, for 15 minutes.
+- **Someone else's device**: an invite can pair a PC of another person. That PC only knows the
+  one PC it was paired with. It never sees your other devices, can't change your device list,
+  and is never used as an update source.
+- **Pairings that end**: after 1 day, 1 week, 30 days, or never. Right-click a tile →
+  *Pairing ends* changes it.
+- **Reachable over the internet** (⋯ → Pair over the internet). It doesn't use a server or a
+  relay:
+  - it forwards a router port with UPnP or NAT-PMP, and listens on IPv6 where the PC has a
+    public address;
+  - devices exchange their addresses whenever they talk;
+  - each PC leaves an encrypted note for each paired device on the BitTorrent DHT, under a name
+    only those two devices can compute;
+  - files go straight from PC to PC.
+- `edgedrop --net-check` shows whether this PC can be reached from the internet.
+
+### Hardening
+- Local pairing (the 6-digit code) only accepts connections from the local network.
+- Each address outside your network gets at most 3 connections at once.
+- Files from someone else's device get the "downloaded from the internet" mark, as browser
+  downloads do: Windows asks before running them, and Office opens them in Protected View.
+
+### Documentation
+- README: how a transfer works step by step, what protects it and what doesn't, a comparison
+  with cloud drives and messengers, and everything EdgeDrop does on your PC.
+
 ## 0.2.0
 
 ### Updates and installing

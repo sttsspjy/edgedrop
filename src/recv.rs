@@ -18,14 +18,16 @@ pub fn receive(mut sess: Session, from: Key, offer: &[u8]) -> R<()> {
     crate::win::thread_full_speed();
     let mut r = Rd::new(&offer[1..]);
     let (count, total, largest) = (r.u32()?, r.u64()?, r.u64()?);
-    let (dir, limit, from_name) = {
+    let (dir, limit, from_name, mark) = {
         let g = st();
         let name = g.cfg.peer(&from).map(|p| p.label().to_string()).unwrap_or_default();
+        // Files from someone else's PC get the same "from the internet" mark as downloads.
+        let mark = g.cfg.peer(&from).is_some_and(|p| !p.is_own());
         let mut dir = PathBuf::from(&g.cfg.receive_dir);
         if g.cfg.per_device_folders {
             dir.push(device_folder(&name));
         }
-        (dir, g.cfg.max_file_gb * GB, name)
+        (dir, g.cfg.max_file_gb * GB, name, mark)
     };
 
     let reject = |sess: &mut Session, why: &str| -> R<()> {
@@ -68,7 +70,7 @@ pub fn receive(mut sess: Session, from: Key, offer: &[u8]) -> R<()> {
             state::notify();
         }
     };
-    let res = receive_files(&mut sess, &dir, count, total, limit, &mut progress);
+    let res = receive_files(&mut sess, &dir, count, total, limit, mark, &mut progress);
 
     let mut g = st();
     g.incoming.remove(&id);
@@ -150,6 +152,7 @@ pub fn receive_files(
     count: u32,
     total: u64,
     limit: u64,
+    mark: bool,
     progress: &mut dyn FnMut(u64),
 ) -> R<Option<PathBuf>> {
     let mut tops: HashMap<String, String> = HashMap::new();
@@ -183,6 +186,9 @@ pub fn receive_files(
                             return Err("file larger than offered".into());
                         }
                         received += write_file(sess, &dest, size, single_file, received, progress)?;
+                        if mark {
+                            mark_from_internet(&dest);
+                        }
                     }
                     _ => return Err("unknown entry kind".into()),
                 }
@@ -241,6 +247,15 @@ fn write_file(
     fs::rename(&part, dest).map_err(err)?;
     cleanup.0.clear();
     Ok(got)
+}
+
+/// Give a file the "downloaded from the internet" mark (zone 3) that browsers and mail programs
+/// add. Windows then asks before running it, and Office opens it in Protected View. Drives
+/// without alternate data streams (FAT, exFAT) can't hold the mark; the file is kept anyway.
+pub fn mark_from_internet(p: &Path) {
+    let mut ads = p.as_os_str().to_owned();
+    ads.push(":Zone.Identifier");
+    let _ = fs::write(PathBuf::from(ads), "[ZoneTransfer]\r\nZoneId=3\r\n");
 }
 
 /// Pick a free name for a top-level item ("photo (1).jpg", "Folder (2)") and reserve it
@@ -325,6 +340,20 @@ mod tests {
         assert_eq!(sanitize("COMPUTER.txt").unwrap(), vec!["COMPUTER.txt"]);
         assert_eq!(sanitize("trail. ").unwrap(), vec!["trail"]);
         assert_eq!(sanitize("Photos/2024/a.jpg").unwrap(), vec!["Photos", "2024", "a.jpg"]);
+    }
+
+    #[test]
+    fn files_from_other_people_get_the_download_mark() {
+        let dir = std::env::temp_dir().join(format!("edgedrop-test-{}", crate::util::hex(&crate::util::random::<6>())));
+        fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("setup.exe");
+        fs::write(&p, b"MZ").unwrap();
+        mark_from_internet(&p);
+        let mut ads = p.as_os_str().to_owned();
+        ads.push(":Zone.Identifier");
+        assert!(fs::read_to_string(PathBuf::from(ads)).unwrap().contains("ZoneId=3"));
+        assert_eq!(fs::read(&p).unwrap(), b"MZ", "the file itself is unchanged");
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
