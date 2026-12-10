@@ -209,7 +209,8 @@ MIT, see [LICENSE](LICENSE).
 
 ## Known limits / next steps
 
-- Windows only. An Android version could reuse the protocol (`proto.rs`) unchanged.
+- Windows, plus an Android app in [`android/`](android/README.md) that speaks the same protocol and pairs
+  with your PCs. No macOS, Linux or iOS version yet.
 - The exe is not code-signed (release signing above is EdgeDrop's own update check, not
   Authenticode). PCs with **Smart App Control** turned on will block it until it is code-signed
   (free for open-source projects via SignPath, or via Azure Trusted Signing).

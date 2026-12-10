@@ -1,0 +1,14 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- The screen-edge strip, in EdgeDrop blue -->
+    <path
+        android:fillColor="#FF3B82F6"
+        android:pathData="M66,32 h6 a4,4 0 0 1 4,4 v36 a4,4 0 0 1 -4,4 h-6 a4,4 0 0 1 -4,-4 v-36 a4,4 0 0 1 4,-4 z" />
+    <!-- An arrow flying into it -->
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M30,50 h16 v-8 l12,12 l-12,12 v-8 h-16 z" />
+</vector>
