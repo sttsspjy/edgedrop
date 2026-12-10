@@ -1,0 +1,79 @@
+# Every push / PR: test and build. A pushed tag like v0.3.0: also publish a GitHub release
+# with edgedrop.exe + latest.json (+ the signature), which is what installed copies look for.
+#
+# Optional settings (repo Settings -> Secrets and variables -> Actions):
+#   secret   EDGEDROP_SIGNING_KEY    private key from `edgedrop --gen-release-key` (see README)
+#   variable EDGEDROP_UPDATE_SOURCE  bake a different default update source into the exe
+#                                    (for private forks: GitHub only serves release files of
+#                                    public repositories anonymously)
+name: build
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: MinGW tools (dlltool, as, windres + its preprocessor)
+        id: msys2
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: false
+          install: mingw-w64-ucrt-x86_64-binutils mingw-w64-ucrt-x86_64-gcc
+
+      - name: Rust (GNU toolchain, like build.ps1)
+        shell: pwsh
+        run: |
+          rustup toolchain install stable-x86_64-pc-windows-gnu --profile minimal
+          rustup default stable-x86_64-pc-windows-gnu
+          "${{ steps.msys2.outputs.msys2-location }}\ucrt64\bin" | Out-File -Append -Encoding utf8 $env:GITHUB_PATH
+
+      - name: Test
+        shell: pwsh
+        run: cargo test
+
+      - name: Build and package
+        shell: pwsh
+        env:
+          EDGEDROP_SIGNING_KEY: ${{ secrets.EDGEDROP_SIGNING_KEY }}
+          EDGEDROP_UPDATE_SOURCE: ${{ vars.EDGEDROP_UPDATE_SOURCE }}
+          EDGEDROP_REQUIRE_SIGNED: ${{ startsWith(github.ref, 'refs/tags/v') }}
+        run: .\build.ps1 publish dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: edgedrop
+          path: dist/
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: edgedrop
+          path: dist
+
+      - name: The tag must match the version in Cargo.toml
+        run: |
+          v=$(jq -r .version dist/latest.json)
+          if [ "v$v" != "$GITHUB_REF_NAME" ]; then echo "tag is $GITHUB_REF_NAME but the build is $v"; exit 1; fi
+
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --title "EdgeDrop $GITHUB_REF_NAME" --generate-notes

@@ -15,13 +15,16 @@ use windows::Win32::Security::Cryptography::{
 use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
 use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::System::ProcessStatus::K32EmptyWorkingSet;
-use windows::Win32::System::Registry::{HKEY_CURRENT_USER, REG_SZ, RRF_RT_REG_SZ, RegDeleteKeyValueW, RegGetValueW, RegSetKeyValueW};
+use windows::Win32::System::Registry::{
+    HKEY_CURRENT_USER, REG_DWORD, REG_SZ, RRF_RT_REG_DWORD, RRF_RT_REG_SZ, RegDeleteKeyValueW, RegDeleteTreeW, RegGetValueW, RegSetKeyValueW,
+};
 use windows::Win32::System::Threading::{
     CreateMutexW, GetCurrentProcess, GetCurrentThread, PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
     PROCESS_POWER_THROTTLING_STATE, ProcessPowerThrottling, SetProcessInformation, SetThreadInformation,
     THREAD_POWER_THROTTLING_EXECUTION_SPEED, THREAD_POWER_THROTTLING_STATE, ThreadPowerThrottling,
 };
 use windows::Win32::UI::Shell::{FOLDERID_Downloads, KNOWN_FOLDER_FLAG, SHGetKnownFolderPath, ShellExecuteW};
+use windows::core::GUID;
 use windows::Win32::UI::WindowsAndMessaging::{
     IDYES, MB_ICONERROR, MB_ICONINFORMATION, MB_ICONQUESTION, MB_OK, MB_SETFOREGROUND, MB_TOPMOST, MB_YESNO, MessageBoxW,
     SW_SHOWNORMAL,
@@ -29,6 +32,14 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{HSTRING, PCWSTR, w};
 
 use crate::util::wide;
+
+/// Let CLI commands print to the console they were started from (this is a GUI program).
+pub fn attach_console() {
+    use windows::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole};
+    unsafe {
+        let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+    }
+}
 
 pub fn info(title: &str, text: &str) {
     unsafe {
@@ -93,11 +104,60 @@ pub fn unprotect(data: &[u8]) -> Option<Vec<u8>> {
 }
 
 pub fn downloads_dir() -> Option<String> {
+    known_folder(&FOLDERID_Downloads).map(|p| p.to_string_lossy().into_owned())
+}
+
+pub fn known_folder(id: &GUID) -> Option<std::path::PathBuf> {
     unsafe {
-        let p = SHGetKnownFolderPath(&FOLDERID_Downloads, KNOWN_FOLDER_FLAG(0), None).ok()?;
+        let p = SHGetKnownFolderPath(id, KNOWN_FOLDER_FLAG(0), None).ok()?;
         let s = p.to_string().ok();
         CoTaskMemFree(Some(p.0 as _));
-        s
+        s.map(std::path::PathBuf::from)
+    }
+}
+
+/// HKCU string value (the key is created if needed).
+pub fn reg_set_str(subkey: &str, name: &str, value: &str) -> bool {
+    let v = wide(value);
+    unsafe {
+        RegSetKeyValueW(
+            HKEY_CURRENT_USER,
+            &HSTRING::from(subkey),
+            &HSTRING::from(name),
+            REG_SZ.0,
+            Some(v.as_ptr() as *const _),
+            (v.len() * 2) as u32,
+        ) == ERROR_SUCCESS
+    }
+}
+
+pub fn reg_set_dword(subkey: &str, name: &str, value: u32) -> bool {
+    unsafe {
+        RegSetKeyValueW(HKEY_CURRENT_USER, &HSTRING::from(subkey), &HSTRING::from(name), REG_DWORD.0, Some(&value as *const u32 as *const _), 4)
+            == ERROR_SUCCESS
+    }
+}
+
+pub fn reg_get_dword(subkey: &str, name: &str) -> Option<u32> {
+    let mut v: u32 = 0;
+    let mut len = 4u32;
+    unsafe {
+        (RegGetValueW(
+            HKEY_CURRENT_USER,
+            &HSTRING::from(subkey),
+            &HSTRING::from(name),
+            RRF_RT_REG_DWORD,
+            None,
+            Some(&mut v as *mut u32 as *mut _),
+            Some(&mut len),
+        ) == ERROR_SUCCESS)
+            .then_some(v)
+    }
+}
+
+pub fn reg_delete_tree(subkey: &str) {
+    unsafe {
+        let _ = RegDeleteTreeW(HKEY_CURRENT_USER, &HSTRING::from(subkey));
     }
 }
 
@@ -115,9 +175,16 @@ pub fn autostart_enabled() -> bool {
 }
 
 pub fn set_autostart(on: bool) -> bool {
+    match std::env::current_exe() {
+        Ok(exe) => set_autostart_for(on, &exe),
+        Err(_) => false,
+    }
+}
+
+/// Start `exe` with Windows (or stop starting EdgeDrop with Windows).
+pub fn set_autostart_for(on: bool, exe: &Path) -> bool {
     unsafe {
         if on {
-            let Ok(exe) = std::env::current_exe() else { return false };
             let val = wide(&format!("\"{}\"", exe.display()));
             RegSetKeyValueW(
                 HKEY_CURRENT_USER,
@@ -129,6 +196,16 @@ pub fn set_autostart(on: bool) -> bool {
             ) == ERROR_SUCCESS
         } else {
             RegDeleteKeyValueW(HKEY_CURRENT_USER, RUN_KEY, w!("EdgeDrop")) == ERROR_SUCCESS
+        }
+    }
+}
+
+/// Open a web link in the default browser (https only).
+pub fn open_url(url: &str) {
+    if url.starts_with("https://") || url.starts_with("http://") {
+        let w = wide(url);
+        unsafe {
+            ShellExecuteW(None, w!("open"), PCWSTR(w.as_ptr()), None, None, SW_SHOWNORMAL);
         }
     }
 }
