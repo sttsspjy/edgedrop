@@ -24,6 +24,7 @@ pub const CHUNK: usize = MAX_PLAIN - 1;
 pub const M_PING: u8 = 1; // + roster
 pub const M_PONG: u8 = 2; // + roster
 pub const M_OFFER: u8 = 10; // u32 entries, u64 total bytes, u64 largest file
+pub const M_TEXT: u8 = 14; // UTF-8 text for the receiver's clipboard (0.2+); answered with M_DONE_OK
 pub const M_ACCEPT: u8 = 11;
 pub const M_REJECT: u8 = 12; // + str reason
 pub const M_FILE: u8 = 13; // u8 kind, str relative path ('/' separated), u64 size
@@ -33,6 +34,11 @@ pub const M_DONE_OK: u8 = 31;
 pub const M_CANCEL: u8 = 40;
 pub const M_PAIR_YES: u8 = 50;
 pub const M_PAIR_NO: u8 = 51;
+pub const M_UPD_GET: u8 = 60; // "send me your EdgeDrop build" (0.2+)
+pub const M_UPD_INFO: u8 = 61; // str version, u64 size, 32-byte SHA-256, str signature (hex, may be empty); then M_DATA..., M_DONE
+
+/// Longest text sent as a clipboard message; longer text travels as a .txt file instead.
+pub const MAX_TEXT: usize = MAX_PLAIN - 1;
 
 pub const KIND_FILE: u8 = 0;
 pub const KIND_DIR: u8 = 1;
@@ -107,14 +113,16 @@ impl<'a> Rd<'a> {
     }
 }
 
-/// First payload of every handshake: who I am and where I listen.
+/// First payload of every handshake: who I am, where I listen and (0.2+) which version I run.
+/// Older versions stop reading after the name, so fields can be appended without breaking them.
 pub struct Hello {
     pub port: u16,
     pub name: String,
+    pub version: Option<String>,
 }
 
 pub fn hello_bytes(port: u16, name: &str) -> Vec<u8> {
-    W::new(1).u16(port).str(name).0
+    W::new(1).u16(port).str(name).str(crate::util::VERSION).0
 }
 
 pub fn parse_hello(b: &[u8]) -> R<Hello> {
@@ -122,7 +130,9 @@ pub fn parse_hello(b: &[u8]) -> R<Hello> {
     if r.u8()? != 1 {
         return Err("unsupported protocol version".into());
     }
-    Ok(Hello { port: r.u16()?, name: r.str()? })
+    let (port, name) = (r.u16()?, r.str()?);
+    let version = r.str().ok().filter(|v| !v.is_empty() && v.len() <= 32 && v.chars().all(|c| c.is_ascii_graphic()));
+    Ok(Hello { port, name, version })
 }
 
 // ---------- framing ----------
@@ -338,6 +348,19 @@ mod tests {
         });
         assert!(initiate(a, &ska, &wrong, &hello_bytes(1, "A")).is_err());
         t.join().unwrap();
+    }
+
+    #[test]
+    fn hello_is_backward_compatible() {
+        // What 0.1.x sends: no version field.
+        let old = W::new(1).u16(7).str("Old PC").0;
+        let h = parse_hello(&old).unwrap();
+        assert_eq!((h.port, h.name.as_str(), h.version), (7, "Old PC", None));
+        // What we send parses fully, and its prefix is exactly what 0.1.x reads.
+        let new = hello_bytes(9, "New PC");
+        let h = parse_hello(&new).unwrap();
+        assert_eq!(h.version.as_deref(), Some(crate::util::VERSION));
+        assert!(new.starts_with(&W::new(1).u16(9).str("New PC").0));
     }
 
     #[test]

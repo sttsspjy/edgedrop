@@ -6,9 +6,9 @@ use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use crate::proto::{KIND_DIR, KIND_FILE, M_ACCEPT, M_CANCEL, M_DATA, M_DONE, M_DONE_OK, M_FILE, M_REJECT, Rd, Session, W};
-use crate::state::{self, Flash, Incoming, st};
-use crate::util::{GB, Key, R, err};
+use crate::proto::{KIND_DIR, KIND_FILE, M_ACCEPT, M_CANCEL, M_DATA, M_DONE, M_DONE_OK, M_FILE, M_REJECT, MAX_TEXT, Rd, Session, W};
+use crate::state::{self, Action, Flash, HistItem, Incoming, Speed, UiEvent, st};
+use crate::util::{GB, Key, R, err, fmt_bytes, now_ms};
 use crate::{log, win};
 
 const MAX_ENTRIES: u32 = 200_000;
@@ -21,7 +21,11 @@ pub fn receive(mut sess: Session, from: Key, offer: &[u8]) -> R<()> {
     let (dir, limit, from_name) = {
         let g = st();
         let name = g.cfg.peer(&from).map(|p| p.label().to_string()).unwrap_or_default();
-        (PathBuf::from(&g.cfg.receive_dir), g.cfg.max_file_gb * GB, name)
+        let mut dir = PathBuf::from(&g.cfg.receive_dir);
+        if g.cfg.per_device_folders {
+            dir.push(device_folder(&name));
+        }
+        (dir, g.cfg.max_file_gb * GB, name)
     };
 
     let reject = |sess: &mut Session, why: &str| -> R<()> {
@@ -38,10 +42,8 @@ pub fn receive(mut sess: Session, from: Key, offer: &[u8]) -> R<()> {
     if fs::create_dir_all(&dir).is_err() {
         return reject(&mut sess, "receive folder unavailable");
     }
-    if let Some(free) = win::disk_free(&dir) {
-        if total.saturating_add(64 * 1024 * 1024) > free {
-            return reject(&mut sess, "receiver disk is full");
-        }
+    if let Some(free) = win::disk_free(&dir) && total.saturating_add(64 * 1024 * 1024) > free {
+        return reject(&mut sess, "receiver disk is full");
     }
     sess.send(&[M_ACCEPT])?;
     let _ = sess.stream.set_read_timeout(Some(Duration::from_secs(60)));
@@ -50,7 +52,7 @@ pub fn receive(mut sess: Session, from: Key, offer: &[u8]) -> R<()> {
         let mut g = st();
         let id = g.next_incoming;
         g.next_incoming += 1;
-        g.incoming.insert(id, Incoming { from, done: 0, total });
+        g.incoming.insert(id, Incoming { from, done: 0, total, count, speed: Speed::new(0) });
         id
     };
     state::notify();
@@ -61,6 +63,7 @@ pub fn receive(mut sess: Session, from: Key, offer: &[u8]) -> R<()> {
             last = Instant::now();
             if let Some(i) = st().incoming.get_mut(&id) {
                 i.done = done;
+                i.speed.sample(done);
             }
             state::notify();
         }
@@ -73,6 +76,20 @@ pub fn receive(mut sess: Session, from: Key, offer: &[u8]) -> R<()> {
         Ok(first) => {
             log!("received {count} item(s), {total} bytes from {from_name}");
             if let Some(p) = first {
+                let what = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                let body = if count > 1 && !p.is_dir() {
+                    format!("{what} and more ({})", fmt_bytes(total))
+                } else {
+                    format!("{what} ({})", fmt_bytes(total))
+                };
+                g.toast(format!("Received from {from_name}"), body, Action::Show(p.clone()));
+                g.add_history(HistItem {
+                    path: Some(p.to_string_lossy().into_owned()),
+                    text: None,
+                    from: from_name.clone(),
+                    at: now_ms(),
+                    count,
+                });
                 g.last_received = Some((p.clone(), from_name, Instant::now()));
             }
             g.flash(Flash::Good, 1500);
@@ -85,6 +102,36 @@ pub fn receive(mut sess: Session, from: Key, offer: &[u8]) -> R<()> {
     drop(g);
     state::notify();
     res.map(|_| ())
+}
+
+/// Text sent with "Send clipboard" (or dragged text): straight onto this PC's clipboard.
+pub fn receive_text(mut sess: Session, from: Key, bytes: &[u8]) -> R<()> {
+    if bytes.is_empty() || bytes.len() > MAX_TEXT {
+        return Err("bad text message".into());
+    }
+    let text = String::from_utf8(bytes.to_vec()).map_err(|_| "text is not UTF-8".to_string())?;
+    sess.send(&[M_DONE_OK])?;
+    let mut g = st();
+    let from_name = g.cfg.peer(&from).map(|p| p.label().to_string()).unwrap_or_default();
+    log!("received {} bytes of text from {from_name}", text.len());
+    let preview: String = text.chars().take(80).map(|c| if c.is_control() { ' ' } else { c }).collect();
+    let url = text.trim();
+    let is_url = (url.starts_with("https://") || url.starts_with("http://")) && !url.contains(char::is_whitespace);
+    let action = if is_url { Action::OpenUrl(url.to_string()) } else { Action::None };
+    let title = if is_url { format!("Link from {from_name} (copied)") } else { format!("Text from {from_name} (copied)") };
+    g.events.push(UiEvent::SetClipboard(text.clone()));
+    g.toast(title, if is_url { format!("{preview}
+Click to open it") } else { preview }, action);
+    g.add_history(HistItem { path: None, text: Some(text), from: from_name, at: now_ms(), count: 1 });
+    g.flash(Flash::Good, 1200);
+    drop(g);
+    state::notify();
+    Ok(())
+}
+
+/// Folder name for "a folder per device" (the device's label, made safe for Windows).
+pub fn device_folder(label: &str) -> String {
+    sanitize(&label.replace('/', "_")).ok().and_then(|v| v.into_iter().next()).unwrap_or_else(|| "Other device".into())
 }
 
 /// Deletes the paths it holds unless disarmed (partial files after an error).
@@ -278,6 +325,14 @@ mod tests {
         assert_eq!(sanitize("COMPUTER.txt").unwrap(), vec!["COMPUTER.txt"]);
         assert_eq!(sanitize("trail. ").unwrap(), vec!["trail"]);
         assert_eq!(sanitize("Photos/2024/a.jpg").unwrap(), vec!["Photos", "2024", "a.jpg"]);
+    }
+
+    #[test]
+    fn device_folder_names_are_safe() {
+        assert_eq!(device_folder("Laptop"), "Laptop");
+        assert_eq!(device_folder("My PC: work/home"), "My PC_ work_home");
+        assert_eq!(device_folder("con"), "_con");
+        assert_eq!(device_folder(""), "Other device");
     }
 
     #[test]

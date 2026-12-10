@@ -20,6 +20,12 @@ pub struct Peer {
     pub updated_at: u64,
     #[serde(default)]
     pub removed: bool,
+    /// When this device last answered (ms since 1970), for "seen 2 h ago" on its tile.
+    #[serde(default)]
+    pub last_seen: u64,
+    /// EdgeDrop version it reported the last time it connected.
+    #[serde(default)]
+    pub version: Option<String>,
 }
 
 impl Peer {
@@ -37,6 +43,25 @@ pub enum Edge {
     Right,
 }
 
+/// How visible the collapsed strip is.
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Debug, Default)]
+pub enum StripStyle {
+    #[default]
+    Visible,
+    Subtle,
+    /// Invisible until hovered (it still shows transfer progress and flashes).
+    Hidden,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Debug, Default)]
+pub enum Theme {
+    /// Follow Windows' light/dark app setting.
+    #[default]
+    System,
+    Dark,
+    Light,
+}
+
 fn d_port() -> u16 {
     DEFAULT_PORT
 }
@@ -48,6 +73,12 @@ fn d_pos() -> f32 {
 }
 fn d_max() -> u64 {
     20
+}
+fn d_true() -> bool {
+    true
+}
+fn d_hover() -> u32 {
+    150
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -71,6 +102,68 @@ pub struct Config {
     pub public_key: String,
     #[serde(default)]
     pub peers: Vec<Peer>,
+
+    /// Monitor the strip sits on (its device name, e.g. \\.\DISPLAY2). None = primary.
+    #[serde(default)]
+    pub monitor: Option<String>,
+    #[serde(default)]
+    pub strip_style: StripStyle,
+    /// How long the mouse must rest on the strip before it opens (dragging opens it at once).
+    #[serde(default = "d_hover")]
+    pub hover_delay_ms: u32,
+    #[serde(default)]
+    pub theme: Theme,
+    #[serde(default = "d_true")]
+    pub tray_icon: bool,
+    #[serde(default = "d_true")]
+    pub notifications: bool,
+    /// Save what each device sends into its own subfolder of the receive folder.
+    #[serde(default)]
+    pub per_device_folders: bool,
+    /// Keep "EdgeDrop - <device>" shortcuts in Explorer's Send to menu.
+    #[serde(default)]
+    pub send_to_menu: bool,
+    /// Check the update source once a day and install new versions by themselves.
+    #[serde(default = "d_true")]
+    pub auto_update: bool,
+    /// Pick up newer versions from paired devices.
+    #[serde(default = "d_true")]
+    pub peer_updates: bool,
+    /// https URL of a latest.json, or a folder (e.g. a synced OneDrive folder or a NAS share)
+    /// holding latest.json + edgedrop.exe. None = the project's GitHub releases.
+    #[serde(default)]
+    pub update_source: Option<String>,
+    #[serde(default)]
+    pub last_update_check: u64,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Config {
+            device_name: "My PC".into(),
+            name_updated_at: 0,
+            port: DEFAULT_PORT,
+            receive_dir: String::new(),
+            edge: Edge::Right,
+            strip_pos: 0.5,
+            max_file_gb: 20,
+            secret_key: String::new(),
+            public_key: String::new(),
+            peers: Vec::new(),
+            monitor: None,
+            strip_style: StripStyle::Visible,
+            hover_delay_ms: d_hover(),
+            theme: Theme::System,
+            tray_icon: true,
+            notifications: true,
+            per_device_folders: false,
+            send_to_menu: false,
+            auto_update: true,
+            peer_updates: true,
+            update_source: None,
+            last_update_check: 0,
+        }
+    }
 }
 
 impl Config {
@@ -88,6 +181,16 @@ impl Config {
     }
     pub fn is_trusted(&self, k: &Key) -> bool {
         self.peer(k).is_some_and(|p| !p.removed)
+    }
+    /// Find a paired device by its label, its own name, or the start of its key.
+    pub fn find_peer(&self, query: &str) -> Option<&Peer> {
+        let q = query.trim().to_lowercase();
+        if q.is_empty() {
+            return None;
+        }
+        self.active_peers()
+            .find(|p| p.label().to_lowercase() == q || p.name.to_lowercase() == q)
+            .or_else(|| self.active_peers().find(|p| q.len() >= 8 && p.pubkey.starts_with(&q)))
     }
 }
 
@@ -129,12 +232,9 @@ pub fn load_or_create() -> R<(Config, Key, bool)> {
         name_updated_at: now_ms(),
         port,
         receive_dir,
-        edge: Edge::Right,
-        strip_pos: 0.5,
-        max_file_gb: 20,
         secret_key: hex(&protected),
         public_key: hex(&pk),
-        peers: Vec::new(),
+        ..Config::default()
     };
     save(&cfg)?;
     Ok((cfg, sk, true))
@@ -146,4 +246,44 @@ pub fn save(cfg: &Config) -> R<()> {
     let text = serde_json::to_string_pretty(cfg).map_err(err)?;
     std::fs::write(&tmp, text).map_err(err)?;
     std::fs::rename(&tmp, &path).map_err(err)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn old_config_files_still_load_with_new_defaults() {
+        let old = r#"{"device_name":"PC","port":47819,"receive_dir":"C:\\x","edge":"Left","strip_pos":0.3,
+            "max_file_gb":20,"secret_key":"00","public_key":"11",
+            "peers":[{"pubkey":"ab","name":"Laptop","port":1,"updated_at":5}]}"#;
+        let c: Config = serde_json::from_str(old).unwrap();
+        assert_eq!(c.edge, Edge::Left);
+        assert!(c.tray_icon && c.notifications && c.auto_update && c.peer_updates);
+        assert_eq!(c.hover_delay_ms, 150);
+        assert_eq!(c.strip_style, StripStyle::Visible);
+        assert_eq!(c.peers[0].last_seen, 0);
+        assert!(c.peers[0].version.is_none());
+    }
+
+    #[test]
+    fn find_peer_by_label_name_or_key_prefix() {
+        let mut c = Config::default();
+        c.peers.push(Peer {
+            pubkey: "0123456789abcdef".repeat(4),
+            name: "LAPTOP-7".into(),
+            alias: Some("Laptop".into()),
+            addr: None,
+            port: 1,
+            updated_at: 1,
+            removed: false,
+            last_seen: 0,
+            version: None,
+        });
+        assert!(c.find_peer("laptop").is_some());
+        assert!(c.find_peer("LAPTOP-7").is_some());
+        assert!(c.find_peer("0123456789ab").is_some());
+        assert!(c.find_peer("0123").is_none(), "too short to be a key prefix");
+        assert!(c.find_peer("desktop").is_none());
+    }
 }

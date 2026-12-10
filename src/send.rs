@@ -8,10 +8,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use crate::proto::{CHUNK, KIND_DIR, KIND_FILE, M_ACCEPT, M_CANCEL, M_DATA, M_DONE, M_DONE_OK, M_FILE, M_OFFER, M_REJECT, Rd, Session, W};
-use crate::state::{self, Flash, Outgoing, XState, st};
+use crate::proto::{
+    CHUNK, KIND_DIR, KIND_FILE, M_ACCEPT, M_CANCEL, M_DATA, M_DONE, M_DONE_OK, M_FILE, M_OFFER, M_REJECT, M_TEXT, MAX_TEXT, Rd, Session,
+    W,
+};
+use crate::state::{self, Action, Flash, Outgoing, Payload, Speed, XState, st};
 use crate::util::{GB, Key, R};
-use crate::{log, net, win};
+use crate::{log, net, update, win};
 
 pub struct Entry {
     pub src: PathBuf,
@@ -129,27 +132,17 @@ fn peer_lock(pk: &Key) -> Arc<Mutex<()>> {
     LOCKS.get_or_init(Default::default).lock().unwrap_or_else(|p| p.into_inner()).entry(*pk).or_default().clone()
 }
 
-/// Called by the UI when files are dropped on a device's tile.
-pub fn start_send(pk: Key, paths: Vec<PathBuf>) {
+/// Called by the UI when files (or text) are dropped on a device's tile, picked with a click,
+/// sent from the clipboard or handed over by `edgedrop --send`.
+pub fn start_send(pk: Key, payload: Payload) {
     let cancel = {
         let mut g = st();
-        let o = g.outgoing.entry(pk).or_insert_with(|| Outgoing {
-            done: 0,
-            total: 0,
-            jobs: 0,
-            state: XState::Done,
-            ended: None,
-            cancel: Arc::new(AtomicBool::new(false)),
-        });
+        let o = g.outgoing.entry(pk).or_insert_with(Outgoing::new);
         if o.state != XState::Running {
-            *o = Outgoing {
-                done: 0,
-                total: 0,
-                jobs: 0,
-                state: XState::Running,
-                ended: None,
-                cancel: Arc::new(AtomicBool::new(false)),
-            };
+            *o = Outgoing::new();
+        }
+        if o.jobs == 0 {
+            o.label = payload.label();
         }
         o.jobs += 1;
         o.cancel.clone()
@@ -157,12 +150,75 @@ pub fn start_send(pk: Key, paths: Vec<PathBuf>) {
     state::notify();
     net::spawn("send", move || {
         win::thread_full_speed();
-        let res = run(&pk, &paths, &cancel);
-        finish(&pk, res);
+        let res = run(&pk, &payload, &cancel);
+        finish(&pk, &payload, res);
     });
 }
 
-fn run(pk: &Key, paths: &[PathBuf], cancel: &AtomicBool) -> R<u64> {
+/// Retry everything that failed for this device. Returns false if there was nothing to retry.
+pub fn retry(pk: Key) -> bool {
+    let todo = {
+        let mut g = st();
+        match g.outgoing.get_mut(&pk) {
+            Some(o) if o.state != XState::Running && !o.retry.is_empty() => std::mem::take(&mut o.retry),
+            _ => return false,
+        }
+    };
+    for p in todo {
+        start_send(pk, p);
+    }
+    true
+}
+
+fn run(pk: &Key, payload: &Payload, cancel: &AtomicBool) -> R<u64> {
+    match payload {
+        Payload::Files(paths) => run_files(pk, paths, cancel),
+        Payload::Text(t) if t.len() > MAX_TEXT => {
+            // Too long for one clipboard message: send it as a text file instead.
+            let dir = std::env::temp_dir().join("EdgeDrop");
+            let _ = std::fs::create_dir_all(&dir);
+            let p = dir.join(format!("Clipboard text {}.txt", crate::util::now_ms() / 1000));
+            std::fs::write(&p, t).map_err(|e| format!("Can't save the text: {e}"))?;
+            run_files(pk, &[p], cancel)
+        }
+        Payload::Text(t) => run_text(pk, t, cancel),
+    }
+}
+
+fn run_text(pk: &Key, text: &str, cancel: &AtomicBool) -> R<u64> {
+    let total = text.len() as u64;
+    if let Some(o) = st().outgoing.get_mut(pk) {
+        o.total += total;
+    }
+    let lock = peer_lock(pk);
+    let _turn = lock.lock().unwrap_or_else(|p| p.into_inner());
+    if cancel.load(Ordering::Relaxed) {
+        return Err("Cancelled".into());
+    }
+    let mut sess = net::connect_peer(pk)?;
+    // connect_peer just recorded the version the device runs; 0.1.x has no clipboard support.
+    let (version, name) = {
+        let g = st();
+        let p = g.cfg.peer(pk);
+        (p.and_then(|p| p.version.clone()), p.map(|p| p.label().to_string()).unwrap_or_default())
+    };
+    if !version.as_deref().is_some_and(|v| !update::is_newer("0.2.0", v)) {
+        return Err(format!("Update EdgeDrop on {name} to send text"));
+    }
+    let mut msg = Vec::with_capacity(1 + text.len());
+    msg.push(M_TEXT);
+    msg.extend_from_slice(text.as_bytes());
+    sess.send(&msg)?;
+    if sess.recv()?[0] != M_DONE_OK {
+        return Err("Receiver did not confirm".into());
+    }
+    if let Some(o) = st().outgoing.get_mut(pk) {
+        o.done += total;
+    }
+    Ok(total)
+}
+
+fn run_files(pk: &Key, paths: &[PathBuf], cancel: &AtomicBool) -> R<u64> {
     let entries = collect(paths)?;
     let limit = st().cfg.max_file_gb * GB;
     if let Some(big) = entries.iter().find(|e| e.size > limit) {
@@ -181,6 +237,10 @@ fn run(pk: &Key, paths: &[PathBuf], cancel: &AtomicBool) -> R<u64> {
         return Err("Cancelled".into());
     }
     let mut sess = net::connect_peer(pk)?;
+    if let Some(o) = st().outgoing.get_mut(pk) {
+        o.label = Payload::Files(paths.to_vec()).label();
+        o.speed = Speed::new(o.done);
+    }
     let mut last = Instant::now();
     let mut reported = 0u64;
     let mut add = |sent: u64, force: bool| {
@@ -188,6 +248,8 @@ fn run(pk: &Key, paths: &[PathBuf], cancel: &AtomicBool) -> R<u64> {
             last = Instant::now();
             if let Some(o) = st().outgoing.get_mut(pk) {
                 o.done += sent - reported;
+                let d = o.done;
+                o.speed.sample(d);
             }
             reported = sent;
             state::notify();
@@ -198,7 +260,7 @@ fn run(pk: &Key, paths: &[PathBuf], cancel: &AtomicBool) -> R<u64> {
     Ok(sent)
 }
 
-fn finish(pk: &Key, res: R<u64>) {
+fn finish(pk: &Key, payload: &Payload, res: R<u64>) {
     let mut g = st();
     let name = g.cfg.peer(pk).map(|p| p.label().to_string()).unwrap_or_default();
     let mut flash = None;
@@ -209,7 +271,11 @@ fn finish(pk: &Key, res: R<u64>) {
             Err(e) => log!("send to {name} failed: {e}"),
         }
         if let Err(e) = &res {
-            o.state = XState::Failed(e.clone());
+            o.retry.push(payload.clone());
+            // Keep the first error: later ones are usually just "Cancelled" for queued sends.
+            if !matches!(o.state, XState::Failed(_)) {
+                o.state = XState::Failed(e.clone());
+            }
             o.ended = Some(Instant::now());
             o.cancel.store(true, Ordering::Relaxed); // abandon anything queued behind it
             flash = Some(Flash::Bad);
@@ -223,8 +289,11 @@ fn finish(pk: &Key, res: R<u64>) {
     match flash {
         Some(Flash::Good) => g.flash(Flash::Good, 1500),
         Some(Flash::Bad) => {
-            if matches!(res, Err(ref e) if e == "Offline") {
+            if matches!(res, Err(ref e) if e.starts_with("Offline")) {
                 g.set_presence(pk, state::Presence::Offline);
+            }
+            if let Err(e) = &res && e != "Cancelled" {
+                g.toast(format!("Couldn't send to {name}"), format!("{e}\nClick its tile to try again."), Action::OpenPanel);
             }
             g.flash(Flash::Bad, 2500)
         }

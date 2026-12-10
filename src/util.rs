@@ -12,6 +12,7 @@ pub type Key = [u8; 32];
 pub type R<T> = Result<T, String>;
 
 pub const DEFAULT_PORT: u16 = 47819;
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const GB: u64 = 1024 * 1024 * 1024;
 
 pub fn err<E: std::fmt::Display>(e: E) -> String {
@@ -39,10 +40,20 @@ pub fn app_dir() -> PathBuf {
     .clone()
 }
 
+pub fn log_path() -> PathBuf {
+    app_dir().join("edgedrop.log")
+}
+
+/// Identifies one EdgeDrop data folder (one instance per folder; EDGEDROP_HOME allows a second).
+pub fn instance_tag() -> String {
+    hex(&mac(app_dir().to_string_lossy().as_bytes(), &[b"instance"])[..8])
+}
+
 pub fn init_log() {
-    let p = app_dir().join("edgedrop.log");
+    let p = log_path();
     if std::fs::metadata(&p).map(|m| m.len() > 512 * 1024).unwrap_or(false) {
-        let _ = std::fs::remove_file(&p);
+        // Keep the previous log around once, for "what happened before the restart?".
+        let _ = std::fs::rename(&p, app_dir().join("edgedrop.old.log"));
     }
 }
 
@@ -63,7 +74,7 @@ pub fn hex(b: &[u8]) -> String {
 }
 
 pub fn unhex(s: &str) -> Option<Vec<u8>> {
-    if s.len() % 2 != 0 {
+    if !s.len().is_multiple_of(2) {
         return None;
     }
     (0..s.len()).step_by(2).map(|i| u8::from_str_radix(s.get(i..i + 2)?, 16).ok()).collect()
@@ -133,6 +144,44 @@ pub fn fmt_pct(done: u64, total: u64) -> u32 {
     if total == 0 { 100 } else { ((done as f64 / total as f64) * 100.0).floor().min(100.0) as u32 }
 }
 
+/// "932 KB", "4.7 MB", "12 GB".
+pub fn fmt_bytes(n: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
+    let mut v = n as f64;
+    let mut u = 0;
+    while v >= 1000.0 && u < UNITS.len() - 1 {
+        v /= 1024.0;
+        u += 1;
+    }
+    if u == 0 {
+        format!("{n} B")
+    } else if v < 10.0 {
+        format!("{v:.1} {}", UNITS[u])
+    } else {
+        format!("{v:.0} {}", UNITS[u])
+    }
+}
+
+/// "0:42", "12:05", "1:02:03".
+pub fn fmt_eta(secs: f64) -> String {
+    if !secs.is_finite() || secs < 0.0 || secs > 99.0 * 3600.0 {
+        return "\u{2013}".into();
+    }
+    let s = secs.ceil() as u64;
+    if s >= 3600 { format!("{}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60) } else { format!("{}:{:02}", s / 60, s % 60) }
+}
+
+/// "just now", "5 min ago", "3 h ago", "2 days ago".
+pub fn fmt_ago(ms: u64) -> String {
+    let m = ms / 60_000;
+    match m {
+        0 => "just now".into(),
+        1..=59 => format!("{m} min ago"),
+        60..=2879 => format!("{} h ago", m / 60),
+        _ => format!("{} days ago", m / 1440),
+    }
+}
+
 /// Cut a string to at most `max` bytes on a char boundary.
 pub fn truncate_utf8(s: &str, max: usize) -> &str {
     if s.len() <= max {
@@ -171,6 +220,21 @@ mod tests {
         let long = vec![7u8; 300];
         assert_eq!(mac(&long, &[b"x"]), mac(&long, &[b"x"]));
         assert_ne!(mac(&long, &[b"x"]), mac(&long[..299], &[b"x"]));
+    }
+
+    #[test]
+    fn human_formats() {
+        assert_eq!(fmt_bytes(512), "512 B");
+        assert_eq!(fmt_bytes(1536), "1.5 KB");
+        assert_eq!(fmt_bytes(20 * 1024 * 1024), "20 MB");
+        assert_eq!(fmt_bytes(3 * GB), "3.0 GB");
+        assert_eq!(fmt_eta(42.2), "0:43");
+        assert_eq!(fmt_eta(3725.0), "1:02:05");
+        assert_eq!(fmt_eta(f64::INFINITY), "\u{2013}");
+        assert_eq!(fmt_ago(10_000), "just now");
+        assert_eq!(fmt_ago(5 * 60_000), "5 min ago");
+        assert_eq!(fmt_ago(3 * 3_600_000), "3 h ago");
+        assert_eq!(fmt_ago(3 * 86_400_000), "3 days ago");
     }
 
     #[test]

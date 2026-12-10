@@ -171,6 +171,8 @@ fn confirm(p: proto::Paired, ip: IpAddr) -> R<()> {
             port: p.hello.port,
             updated_at: now_ms(),
             removed: false,
+            last_seen: now_ms(),
+            version: p.hello.version.clone(),
         };
         match g.cfg.peer_mut(&p.their_pk) {
             Some(existing) => *existing = entry,
@@ -179,6 +181,7 @@ fn confirm(p: proto::Paired, ip: IpAddr) -> R<()> {
         g.set_presence(&p.their_pk, Presence::Online);
         g.pairing_until = None;
         g.flash(Flash::Good, 2000);
+        g.toast("Paired", format!("\u{201c}{name}\u{201d} is now one of your devices. Drag files onto its tile to send them."), state::Action::OpenPanel);
         g.save();
         g.cfg.active_peers().filter_map(|x| x.key()).filter(|k| *k != p.their_pk).collect()
     };
@@ -189,17 +192,16 @@ fn confirm(p: proto::Paired, ip: IpAddr) -> R<()> {
         let g = st();
         W::new(M_PING).bytes(&net::roster_bytes(&g)).0
     };
-    if sess.send(&mine).is_ok() {
-        if let Ok(m) = sess.recv() {
-            if m[0] == M_PING {
+    if sess.send(&mine).is_ok()
+        && let Ok(m) = sess.recv()
+            && m[0] == M_PING {
                 let m = m[1..].to_vec();
                 let mut g = st();
                 if net::merge_roster(&mut g, &m).unwrap_or(false) {
                     g.save();
                 }
             }
-        }
-    }
+    crate::shell::peers_changed();
     // Tell our other devices about the newcomer right away (they merge our roster on ping).
     for k in others {
         net::spawn("ping", move || {

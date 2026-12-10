@@ -14,10 +14,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::proto::{self, M_OFFER, M_PING, M_PONG, Rd, Session, W};
+use crate::proto::{self, Hello, M_OFFER, M_PING, M_PONG, M_TEXT, M_UPD_GET, Rd, Session, W};
 use crate::state::{self, Presence, Shared, st};
 use crate::util::{DEFAULT_PORT, Key, R, err, hex, mac, now_ms, random, x25519};
-use crate::{log, pair, recv, win};
+use crate::{log, pair, recv, shell, update, win};
 
 const MAX_CONNS: usize = 24;
 static CONNS: AtomicUsize = AtomicUsize::new(0);
@@ -81,7 +81,7 @@ fn session_in(s: TcpStream, ip: IpAddr) -> R<()> {
         (g.sk, proto::hello_bytes(g.cfg.port, &g.cfg.device_name))
     };
     let (mut sess, rpk, their) = proto::respond(s, &sk, &hello, |k| st().cfg.is_trusted(k))?;
-    note_contact(&rpk, ip, their.port);
+    note_contact(&rpk, ip, &their);
     let _ = sess.stream.set_read_timeout(Some(Duration::from_secs(60)));
     let msg = sess.recv()?.to_vec();
     match msg[0] {
@@ -94,27 +94,45 @@ fn session_in(s: TcpStream, ip: IpAddr) -> R<()> {
             sess.send(&pong)
         }
         M_OFFER => recv::receive(sess, rpk, &msg),
+        M_TEXT => recv::receive_text(sess, rpk, &msg[1..]),
+        M_UPD_GET => update::serve(&mut sess),
         _ => Err("unexpected message".into()),
     }
 }
 
-/// A paired device just proved who it is from `ip`: remember where it lives.
-pub fn note_contact(k: &Key, ip: IpAddr, port: u16) {
+/// A paired device just proved who it is from `ip`: remember where it lives, when it was last
+/// seen and which version it runs (a newer one is offered as an update).
+pub fn note_contact(k: &Key, ip: IpAddr, hello: &Hello) {
     let mut g = st();
     g.set_presence(k, Presence::Online);
     let ip_s = ip.to_string();
+    let now = now_ms();
     let mut changed = false;
     if let Some(p) = g.cfg.peer_mut(k) {
-        if p.addr.as_deref() != Some(&ip_s) || p.port != port {
+        if p.addr.as_deref() != Some(&ip_s) || p.port != hello.port {
             p.addr = Some(ip_s);
-            p.port = port;
+            p.port = hello.port;
             changed = true;
         }
+        if hello.version.is_some() && p.version != hello.version {
+            p.version = hello.version.clone();
+            changed = true;
+        }
+        // Saved at most every 10 minutes: "seen 2 h ago" doesn't need more.
+        if now.saturating_sub(p.last_seen) > 600_000 {
+            changed = true;
+        }
+        p.last_seen = now;
     }
     if changed {
         g.save();
     }
+    let peer_updates = g.cfg.peer_updates;
+    drop(g);
     state::notify();
+    if let Some(v) = &hello.version && peer_updates && update::is_newer(v, crate::util::VERSION) {
+        update::fetch_from_peer_later(*k, v.clone());
+    }
 }
 
 // ---------- UDP: find + pairing beacons ----------
@@ -207,7 +225,7 @@ pub fn connect_peer(pk: &Key) -> R<Session> {
         let s = TcpStream::connect_timeout(&sa, timeout).map_err(err)?;
         prep(&s);
         let (sess, their) = proto::initiate(s, &sk, pk, &hello)?;
-        note_contact(pk, sa.ip(), their.port);
+        note_contact(pk, sa.ip(), &their);
         Ok(sess)
     };
     if let Some(ip) = addr {
@@ -265,6 +283,8 @@ pub fn merge_roster(g: &mut Shared, b: &[u8]) -> R<bool> {
                     port,
                     updated_at: at,
                     removed,
+                    last_seen: 0,
+                    version: None,
                 });
                 changed = true;
             }
@@ -279,6 +299,8 @@ fn merge_roster_bytes(b: &[u8]) {
     match merge_roster(&mut g, b) {
         Ok(true) => {
             g.save();
+            drop(g);
+            shell::peers_changed();
             state::notify();
         }
         Ok(false) => {}
@@ -343,36 +365,12 @@ pub fn refresh_presence(max_age: Duration) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{Config, Edge, Peer};
-    use crate::util::{generate_secret, public_from_secret};
-    use std::collections::HashMap;
+    use crate::config::{Config, Peer};
+    use crate::util::generate_secret;
 
     fn shared(name: &str) -> Shared {
-        let sk = generate_secret();
-        Shared {
-            cfg: Config {
-                device_name: name.into(),
-                name_updated_at: 1,
-                port: 1,
-                receive_dir: ".".into(),
-                edge: Edge::Right,
-                strip_pos: 0.5,
-                max_file_gb: 20,
-                secret_key: String::new(),
-                public_key: String::new(),
-                peers: vec![],
-            },
-            sk,
-            pk: public_from_secret(&sk),
-            presence: HashMap::new(),
-            pinging: vec![],
-            outgoing: HashMap::new(),
-            incoming: HashMap::new(),
-            next_incoming: 1,
-            last_received: None,
-            flash: None,
-            pairing_until: None,
-        }
+        let cfg = Config { device_name: name.into(), name_updated_at: 1, port: 1, receive_dir: ".".into(), ..Config::default() };
+        Shared::new(cfg, generate_secret())
     }
 
     fn peer_of(s: &Shared, at: u64) -> Peer {
@@ -384,6 +382,8 @@ mod tests {
             port: 1,
             updated_at: at,
             removed: false,
+            last_seen: 0,
+            version: None,
         }
     }
 

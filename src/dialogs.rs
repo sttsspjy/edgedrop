@@ -1,4 +1,6 @@
-//! The two small dialogs EdgeDrop needs: a one-line text box and a folder picker.
+//! The small dialogs EdgeDrop needs: a one-line text box, and folder/file pickers.
+
+use std::path::PathBuf;
 
 use std::cell::RefCell;
 
@@ -12,9 +14,10 @@ use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, CoTask
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::GetDpiForSystem;
 use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
+use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
 use windows::Win32::UI::Shell::{
-    FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS, FileOpenDialog, IFileOpenDialog, IShellItem, SHCreateItemFromParsingName,
-    SIGDN_FILESYSPATH,
+    FOS_ALLOWMULTISELECT, FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS, FileOpenDialog, IFileOpenDialog, IShellItem,
+    SHCreateItemFromParsingName, SIGDN_FILESYSPATH,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{HSTRING, PCWSTR, w};
@@ -32,7 +35,7 @@ unsafe extern "system" fn input_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
                 let id = (wp.0 & 0xffff) as i32;
                 if id == IDOK.0 {
                     let edit = GetDlgItem(Some(hwnd), ID_EDIT).unwrap_or_default();
-                    let mut buf = [0u16; 256];
+                    let mut buf = [0u16; 1024];
                     let n = GetWindowTextW(edit, &mut buf) as usize;
                     let text = String::from_utf16_lossy(&buf[..n]);
                     RESULT.with(|r| *r.borrow_mut() = Some(Some(text)));
@@ -71,8 +74,8 @@ fn ui_font(scale: f32) -> HFONT {
     }
 }
 
-/// Modal one-line text input. Returns None if cancelled.
-pub fn input_box(title: &str, prompt: &str, initial: &str) -> Option<String> {
+/// Modal one-line text input (up to `max` characters). Returns None if cancelled.
+pub fn input_box(title: &str, prompt: &str, initial: &str, max: usize) -> Option<String> {
     unsafe {
         let hinst = GetModuleHandleW(None).ok()?;
         let class = w!("EdgeDropInput");
@@ -89,7 +92,7 @@ pub fn input_box(title: &str, prompt: &str, initial: &str) -> Option<String> {
 
         let scale = GetDpiForSystem() as f32 / 96.0;
         let px = |v: f32| (v * scale) as i32;
-        let (w, h) = (px(380.0), px(150.0));
+        let (w, h) = (px(if max > 64 { 520.0 } else { 380.0 }), px(150.0));
         let mon = MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY);
         let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
         let _ = GetMonitorInfoW(mon, &mut mi);
@@ -147,7 +150,7 @@ pub fn input_box(title: &str, prompt: &str, initial: &str) -> Option<String> {
             px(26.0),
             ID_EDIT,
         );
-        SendMessageW(edit, EM_LIMITTEXT, Some(WPARAM(48)), None);
+        SendMessageW(edit, EM_LIMITTEXT, Some(WPARAM(max.min(1000))), None);
         let (bw, bh) = (px(84.0), px(28.0));
         let by = m + px(64.0);
         child(w!("BUTTON"), "OK", WS_TABSTOP | WINDOW_STYLE(BS_DEFPUSHBUTTON as u32), WINDOW_EX_STYLE(0), cw - m - 2 * bw - px(8.0), by, bw, bh, IDOK.0);
@@ -194,5 +197,48 @@ pub fn pick_folder(owner: HWND, initial: &str) -> Option<String> {
         let s = p.to_string().ok();
         CoTaskMemFree(Some(p.0 as _));
         s
+    }
+}
+
+fn item_path(item: &IShellItem) -> Option<PathBuf> {
+    unsafe {
+        let p = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+        let s = p.to_string().ok();
+        CoTaskMemFree(Some(p.0 as _));
+        s.map(PathBuf::from)
+    }
+}
+
+/// "Send files…": pick one or more files to send.
+pub fn pick_files(owner: HWND, title: &str) -> Vec<PathBuf> {
+    let run = || -> Option<Vec<PathBuf>> {
+        unsafe {
+            let dlg: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+            let opts = dlg.GetOptions().ok()?;
+            dlg.SetOptions(opts | FOS_ALLOWMULTISELECT | FOS_FORCEFILESYSTEM | FOS_FILEMUSTEXIST).ok()?;
+            let _ = dlg.SetTitle(&HSTRING::from(title));
+            dlg.Show(Some(owner)).ok()?;
+            let items = dlg.GetResults().ok()?;
+            let n = items.GetCount().ok()?;
+            Some((0..n).filter_map(|i| items.GetItemAt(i).ok().and_then(|it| item_path(&it))).collect())
+        }
+    };
+    run().unwrap_or_default()
+}
+
+/// "Update from a file…": pick an edgedrop.exe.
+pub fn pick_exe(owner: HWND) -> Option<PathBuf> {
+    unsafe {
+        let dlg: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+        let opts = dlg.GetOptions().ok()?;
+        dlg.SetOptions(opts | FOS_FORCEFILESYSTEM | FOS_FILEMUSTEXIST).ok()?;
+        let _ = dlg.SetTitle(w!("Pick the new edgedrop.exe"));
+        let spec = [
+            COMDLG_FILTERSPEC { pszName: w!("EdgeDrop program"), pszSpec: w!("*.exe") },
+            COMDLG_FILTERSPEC { pszName: w!("All files"), pszSpec: w!("*.*") },
+        ];
+        let _ = dlg.SetFileTypes(&spec);
+        dlg.Show(Some(owner)).ok()?;
+        item_path(&dlg.GetResult().ok()?)
     }
 }
