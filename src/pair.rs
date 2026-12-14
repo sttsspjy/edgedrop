@@ -10,11 +10,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::config::Peer;
-use crate::proto::{self, M_PAIR_NO, M_PAIR_YES, M_PING, W};
+use crate::config::{Peer, PeerKind};
+use crate::proto::{self, Hello, M_PAIR_NO, M_PAIR_YES, M_PING, Session, W};
 use crate::state::{self, Flash, Presence, st};
 use crate::util::{DEFAULT_PORT, Key, R, err, hex, now_ms};
-use crate::{log, net, win};
+use crate::{inet, log, net, win};
 
 const WINDOW: Duration = Duration::from_secs(120);
 static BUSY: AtomicBool = AtomicBool::new(false);
@@ -124,8 +124,8 @@ pub fn respond(s: TcpStream, ip: IpAddr) -> R<()> {
 }
 
 fn my_hello() -> (Key, Vec<u8>) {
-    let g = st();
-    (g.sk, proto::hello_bytes(g.cfg.port, &g.cfg.device_name))
+    let hello = net::my_hello(None);
+    (st().sk, hello)
 }
 
 fn auto_accept() -> bool {
@@ -159,55 +159,73 @@ fn confirm(p: proto::Paired, ip: IpAddr) -> R<()> {
         win::info("EdgeDrop", &format!("Pairing was cancelled on \u{201c}{name}\u{201d}."));
         return Err("declined there".into());
     }
+    st().pairing_until = None;
+    adopt(sess, p.their_pk, &p.hello, ip, PeerKind::Own, 0);
+    Ok(())
+}
 
-    // Trust it, then swap rosters so the rest of our devices learn about each other.
+/// Trust a device both sides just agreed on (pairing or invite). For one of our own devices,
+/// swap device lists over the same session so all of them learn about each other; someone
+/// else's device is only ever known to this one.
+pub fn adopt(mut sess: Session, their_pk: Key, hello: &Hello, ip: IpAddr, kind: PeerKind, expires_at: u64) {
+    let name = crate::util::truncate_utf8(&hello.name, 48).to_string();
     let others: Vec<Key> = {
         let mut g = st();
+        let alias = g.cfg.peer(&their_pk).and_then(|p| p.alias.clone());
         let entry = Peer {
-            pubkey: hex(&p.their_pk),
+            pubkey: hex(&their_pk),
             name: name.clone(),
-            alias: None,
-            addr: Some(ip.to_string()),
-            port: p.hello.port,
+            alias,
+            addr: net::is_local_ip(&ip).then(|| ip.to_string()),
+            port: hello.port,
             updated_at: now_ms(),
             removed: false,
             last_seen: now_ms(),
-            version: p.hello.version.clone(),
+            version: hello.version.clone(),
+            kind,
+            expires_at,
+            addrs: hello.addrs.iter().filter(|a| inet::usable(a)).map(|a| a.to_string()).collect(),
         };
-        match g.cfg.peer_mut(&p.their_pk) {
+        match g.cfg.peer_mut(&their_pk) {
             Some(existing) => *existing = entry,
             None => g.cfg.peers.push(entry),
         }
-        g.set_presence(&p.their_pk, Presence::Online);
-        g.pairing_until = None;
+        g.set_presence(&their_pk, Presence::Online);
         g.flash(Flash::Good, 2000);
-        g.toast("Paired", format!("\u{201c}{name}\u{201d} is now one of your devices. Drag files onto its tile to send them."), state::Action::OpenPanel);
+        let body = match kind {
+            PeerKind::Own => format!("\u{201c}{name}\u{201d} is now one of your devices. Drag files onto its tile to send them."),
+            PeerKind::Person => format!("You can now send files to \u{201c}{name}\u{201d}. Drag them onto its tile."),
+        };
+        g.toast("Paired", body, state::Action::OpenPanel);
         g.save();
-        g.cfg.active_peers().filter_map(|x| x.key()).filter(|k| *k != p.their_pk).collect()
+        g.cfg.active_peers().filter(|x| x.is_own()).filter_map(|x| x.key()).filter(|k| *k != their_pk).collect()
     };
-    log!("paired with {name}");
+    log!("paired with {name} ({kind:?})");
     state::notify();
 
-    let mine = {
-        let g = st();
-        W::new(M_PING).bytes(&net::roster_bytes(&g)).0
-    };
-    if sess.send(&mine).is_ok()
-        && let Ok(m) = sess.recv()
-            && m[0] == M_PING {
-                let m = m[1..].to_vec();
-                let mut g = st();
-                if net::merge_roster(&mut g, &m).unwrap_or(false) {
-                    g.save();
-                }
+    if kind == PeerKind::Own {
+        let mine = {
+            let g = st();
+            W::new(M_PING).bytes(&net::roster_bytes(&g)).0
+        };
+        if sess.send(&mine).is_ok()
+            && let Ok(m) = sess.recv()
+            && m[0] == M_PING
+        {
+            let m = m[1..].to_vec();
+            let mut g = st();
+            if net::merge_roster(&mut g, &m).unwrap_or(false) {
+                g.save();
             }
-    crate::shell::peers_changed();
-    // Tell our other devices about the newcomer right away (they merge our roster on ping).
-    for k in others {
-        net::spawn("ping", move || {
-            let _ = net::ping(&k);
-        });
+        }
+        // Tell our other devices about the newcomer right away (they merge our roster on ping).
+        for k in others {
+            net::spawn("ping", move || {
+                let _ = net::ping(&k);
+            });
+        }
     }
+    crate::shell::peers_changed();
+    inet::poke(); // leave the new device a DHT note
     state::notify();
-    Ok(())
 }

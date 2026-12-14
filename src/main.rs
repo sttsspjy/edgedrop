@@ -6,9 +6,13 @@
 mod art;
 mod clip;
 mod config;
+mod dht;
 mod dialogs;
+mod inet;
+mod invite;
 mod net;
 mod pair;
+mod portmap;
 mod proto;
 mod recv;
 mod send;
@@ -44,6 +48,16 @@ fn main() {
         "--check-update" => {
             win::attach_console();
             std::process::exit(cli_check_update())
+        }
+        "--net-check" => {
+            win::attach_console();
+            if config::config_path().exists()
+                && let Ok((cfg, sk, _)) = config::load_or_create()
+            {
+                state::init(cfg, sk);
+            }
+            println!("{}", inet::net_check());
+            return;
         }
         "--gen-release-key" => {
             win::attach_console();
@@ -115,15 +129,37 @@ fn main() {
     if cfg!(debug_assertions) && std::env::var_os("EDGEDROP_TEST_PAIR_ON_START").is_some() {
         pair::start();
     }
+    #[cfg(debug_assertions)]
+    if let (Ok(mut code), Ok(role)) = (std::env::var("EDGEDROP_TEST_INVITE"), std::env::var("EDGEDROP_TEST_INVITE_AS")) {
+        // Scripted two-instance test: "inviter-own", "inviter-person-<days>" or "joiner".
+        // Code "auto": make one and leave it in the data folder for the script.
+        if code == "auto" {
+            code = invite::new_code();
+            let _ = std::fs::write(util::app_dir().join("test-invite-code.txt"), &code);
+        }
+        let res = match role.strip_prefix("inviter-") {
+            Some("own") => invite::create_with_code(&code, invite::Terms { kind: config::PeerKind::Own, lifetime_ms: 0 }).map(|_| ()),
+            Some(p) => {
+                let days: u64 = p.trim_start_matches("person-").parse().unwrap_or(0);
+                invite::create_with_code(&code, invite::Terms { kind: config::PeerKind::Person, lifetime_ms: days * 86_400_000 }).map(|_| ())
+            }
+            None => invite::join(&code),
+        };
+        if let Err(e) = res {
+            log!("test invite: {e}");
+        }
+    }
     if shell::is_installed() {
         net::spawn("register", shell::register_installed);
     }
     clip::clean_temp();
     update::start_background_checks();
+    inet::start();
     log!("started {VERSION}, listening on port {}", state::st().cfg.port);
     if let Err(e) = ui::run(first_run, notice) {
         win::error("EdgeDrop", &format!("Could not start the strip: {e}"));
     }
+    inet::shutdown();
     log!("quit");
 }
 

@@ -2,7 +2,7 @@
 //! dragged file) rests on it.
 //!
 //! Idle cost: one window, no timers. Timers run only while the panel is open, during a
-//! flash, while pairing, and for the short open delay and fade-in.
+//! flash, while pairing or an invite is open, and for the short open delay and fade-in.
 
 use std::cell::RefCell;
 use std::path::PathBuf;
@@ -29,11 +29,12 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{BOOL, HSTRING, Ref, implement, w};
 
 use crate::clip::{self, Clip};
-use crate::config::{Edge, StripStyle, Theme};
+use crate::config::{Edge, PeerKind, StripStyle, Theme};
 use crate::state::{self, Action, Flash, MAX_TILES, Payload, Presence, Shared, Staged, Upd, WM_APP_REFRESH, XState, st};
 use crate::tray::{self, WM_APP_TRAY};
 use crate::util::{Key, R, VERSION, err, fmt_ago, fmt_pct, now_ms, truncate_utf8};
-use crate::{dialogs, log, net, pair, send, shell, update, win};
+use crate::invite::{self, Terms};
+use crate::{dialogs, inet, log, net, pair, send, shell, update, win};
 
 const WM_APP_APPBAR: u32 = WM_APP + 2;
 const T_COLLAPSE: usize = 1;
@@ -406,7 +407,7 @@ fn tile_at(i: usize) -> Option<Tile> {
 // ---------- show / hide ----------
 
 fn strip_alpha(g: &Shared) -> u8 {
-    let active = g.busy() || g.flash.is_some_and(|f| f.1 > Instant::now()) || g.pairing_active();
+    let active = g.busy() || g.flash.is_some_and(|f| f.1 > Instant::now()) || g.pairing_active() || invite::active().is_some();
     if active {
         return 235;
     }
@@ -662,14 +663,19 @@ fn peer_status(g: &Shared, k: &Key, hovered: bool, p: &Pal) -> (String, Rgb, Opt
             _ => {}
         }
     }
+    let peer = g.cfg.peer(k);
+    if peer.is_some_and(|p| p.expired()) {
+        return ("Pairing ended".into(), p.muted, None, if hovered { "Click for details".into() } else { String::new() });
+    }
     if let Some(i) = g.incoming.values().find(|i| i.from == *k) {
         let frac = if i.total == 0 { 0.0 } else { i.done as f32 / i.total as f32 };
         let detail = i.speed.describe(i.done, i.total).unwrap_or_else(|| if i.count == 1 { "1 item".into() } else { format!("{} items", i.count) });
         return (format!("Receiving {}%", fmt_pct(i.done, i.total)), p.ok, Some(frac), detail);
     }
-    let seen = g.cfg.peer(k).map(|p| p.last_seen).unwrap_or(0);
+    let seen = peer.map(|p| p.last_seen).unwrap_or(0);
+    let ends = peer.map(|p| p.expires_at).filter(|t| *t > 0).map(|t| format!("Ends {}", fmt_in(t.saturating_sub(now_ms()))));
     match g.presence(k) {
-        Presence::Online => ("Ready".into(), p.ok, None, if hovered { "Click to send files".into() } else { String::new() }),
+        Presence::Online => ("Ready".into(), p.ok, None, if hovered { "Click to send files".into() } else { ends.unwrap_or_default() }),
         Presence::Offline => {
             let detail = if hovered {
                 "Click to check again".into()
@@ -717,7 +723,7 @@ fn draw(dc: HDC, w: i32, h: i32, v: &View) {
         let base = match flash {
             Some(Flash::Good) => p.good,
             Some(Flash::Bad) => p.bad,
-            None if g.pairing_active() => p.purple,
+            None if g.pairing_active() || invite::active().is_some() => p.purple,
             None => p.strip,
         };
         fill(dc, &rc, c(base));
@@ -759,7 +765,7 @@ fn draw(dc: HDC, w: i32, h: i32, v: &View) {
         match t {
             Tile::Peer(k, name) => {
                 let target = hovered && dragging;
-                let offline = g.presence(k) == Presence::Offline;
+                let offline = g.presence(k) == Presence::Offline || !g.cfg.is_trusted(k);
                 let bg = if target {
                     p.accent
                 } else if hovered {
@@ -812,7 +818,13 @@ fn draw(dc: HDC, w: i32, h: i32, v: &View) {
                 let th = gm.th;
                 let k_ = |frac: f32| (th as f32 * frac) as i32;
                 let wide = gm.n <= 1;
-                if pairing {
+                if let Some((inviting, left)) = invite::active() {
+                    let s = left.as_secs();
+                    let title = if inviting { "Invite open" } else { "Joining\u{2026}" };
+                    text(dc, inner(k_(0.14), k_(0.40)), title, f.name, c(p.purple), MID);
+                    let what = if inviting { "for code" } else { "for the PC" };
+                    text(dc, inner(k_(0.42), k_(0.86)), &format!("Waiting {what}\n{}:{:02} left\nClick to cancel.", s / 60, s % 60), f.small, c(p.muted), DT_CENTER | DT_WORDBREAK);
+                } else if pairing {
                     let left = g.pairing_until.map(|t| t.saturating_duration_since(Instant::now()).as_secs()).unwrap_or(0);
                     text(dc, inner(k_(0.14), k_(0.40)), &format!("Pairing\u{2026} {left}s"), f.name, c(p.purple), MID);
                     text(
@@ -1114,13 +1126,28 @@ fn on_click(lp: LPARAM) {
         }
         Some(Hit::Tile(i)) => match tile_at(i) {
             Some(Tile::Pair) => {
-                if pair::active() {
+                if invite::active().is_some() {
+                    invite::cancel()
+                } else if pair::active() {
                     pair::cancel()
                 } else {
                     pair::start()
                 }
             }
             Some(Tile::Peer(k, name)) => {
+                if !st().cfg.is_trusted(&k) {
+                    modal(|| {
+                        win::info(
+                            "EdgeDrop",
+                            &format!(
+                                "The pairing with \u{201c}{name}\u{201d} has ended, so the two PCs no longer talk to each other.\n\n\
+                                 To go on: right-click its tile \u{2192} Pairing ends, and do the same on that PC; or make a new invite.\n\
+                                 Not needed any more: right-click it \u{2192} Unpair."
+                            ),
+                        )
+                    });
+                    return;
+                }
                 if send::retry(k) {
                     return;
                 }
@@ -1245,6 +1272,26 @@ const CMD_OPEN_LOG: usize = 39;
 const CMD_UNINSTALL: usize = 40;
 const CMD_HISTORY_CLEAR: usize = 41;
 const CMD_INSTALL_SELF: usize = 42;
+const CMD_INVITE_OWN: usize = 43;
+const CMD_JOIN: usize = 44;
+const CMD_INVITE_CANCEL: usize = 45;
+const CMD_INTERNET: usize = 46;
+const CMD_INVITE_PERSON: usize = 50; // + index into LIFETIMES
+const CMD_EXPIRE: usize = 60; // + index into LIFETIMES
+
+/// How long a pairing with someone else's device lasts: (menu text, milliseconds; 0 = no end).
+const LIFETIMES: [(&str, u64); 4] = [("with no end date", 0), ("for 1 day", 86_400_000), ("for 1 week", 7 * 86_400_000), ("for 30 days", 30 * 86_400_000)];
+
+/// "in 5 days", "in 3 h", "in 12 min".
+fn fmt_in(ms: u64) -> String {
+    let m = ms / 60_000;
+    match m {
+        0 => "in under a minute".into(),
+        1..=59 => format!("in {m} min"),
+        60..=2879 => format!("in {} h", m / 60),
+        _ => format!("in {} days", m / 1440),
+    }
+}
 const CMD_HISTORY: usize = 100; // + index
 const CMD_MONITOR: usize = 200; // + index
 
@@ -1306,9 +1353,12 @@ fn history_label(h: &state::HistItem) -> String {
 fn show_menu(at: POINT, peer: Option<(Key, String)>, from_tray: bool) {
     let hwnd = ui(|u| u.hwnd);
     let mons = monitors();
-    let (pairing, cfg, sending, retry, history, upd_line, ready, autostart) = {
+    let net_status = inet::status();
+    let inviting = invite::active().is_some();
+    let (pairing, cfg, sending, retry, history, upd_line, ready, autostart, peer_info) = {
         let g = st();
         let o = peer.as_ref().and_then(|(k, _)| g.outgoing.get(k));
+        let peer_info = peer.as_ref().and_then(|(k, _)| g.cfg.peer(k)).map(|p| (p.kind, p.expires_at));
         (
             g.pairing_active(),
             g.cfg.clone(),
@@ -1321,12 +1371,23 @@ fn show_menu(at: POINT, peer: Option<(Key, String)>, from_tray: bool) {
                 _ => None,
             },
             win::autostart_enabled(),
+            peer_info,
         )
     };
 
     let m = Menu::new();
     if let Some((_, name)) = &peer {
         m.note(name);
+        if let Some((kind, expires_at)) = peer_info {
+            m.note(match kind {
+                PeerKind::Own => "One of your devices",
+                PeerKind::Person => "Someone else's device",
+            });
+            if expires_at > 0 {
+                let now = now_ms();
+                m.note(&if now >= expires_at { "Pairing has ended".to_string() } else { format!("Pairing ends {}", fmt_in(expires_at - now)) });
+            }
+        }
         m.item(CMD_SEND_FILES, "Send files\u{2026}");
         match clip::describe() {
             Some(kind) => m.item(CMD_SEND_CLIP, &format!("Send clipboard ({kind})")),
@@ -1339,6 +1400,13 @@ fn show_menu(at: POINT, peer: Option<(Key, String)>, from_tray: bool) {
             m.item(CMD_CANCEL_SEND, "Cancel sending");
         }
         m.item(CMD_RENAME_PEER, "Rename tile\u{2026}");
+        let exp = Menu::new();
+        exp.note("From now on, on this PC (do the same on the other one):");
+        for (i, (label, _)) in LIFETIMES.iter().enumerate() {
+            let label = if i == 0 { "No end date" } else { label.trim_start_matches("for ") };
+            exp.item(CMD_EXPIRE + i, &format!("{}{}", if i == 0 { "" } else { "Ends in " }, label));
+        }
+        m.sub("Pairing ends", exp);
         m.item(CMD_UNPAIR, "Unpair this device\u{2026}");
         m.sep();
     }
@@ -1349,8 +1417,31 @@ fn show_menu(at: POINT, peer: Option<(Key, String)>, from_tray: bool) {
     if pairing {
         m.item(CMD_PAIR_CANCEL, "Cancel pairing");
     } else {
-        m.item(CMD_PAIR, "Pair a new device\u{2026}");
+        m.item(CMD_PAIR, "Pair a new device (same network)\u{2026}");
     }
+    let inet_m = Menu::new();
+    inet_m.item(CMD_INVITE_OWN, "Invite one of my devices\u{2026}");
+    inet_m.sep();
+    inet_m.note("Invite someone else's device:");
+    for (i, (label, _)) in LIFETIMES.iter().enumerate() {
+        inet_m.item(CMD_INVITE_PERSON + i, &format!("    Paired {label}\u{2026}"));
+    }
+    inet_m.sep();
+    inet_m.item(CMD_JOIN, "Enter an invite code\u{2026}");
+    if inviting {
+        inet_m.item(CMD_INVITE_CANCEL, "Cancel the open invite");
+    }
+    inet_m.sep();
+    inet_m.check(CMD_INTERNET, "Reachable over the internet", cfg.internet);
+    if cfg.internet {
+        inet_m.note(&net_status.describe());
+        if !net_status.reachable()
+            && let Some(l) = net_status.seen_line()
+        {
+            inet_m.note(&l);
+        }
+    }
+    m.sub("Pair over the internet", inet_m);
     let hist = Menu::new();
     if history.is_empty() {
         hist.note("Nothing received yet");
@@ -1501,6 +1592,49 @@ fn run_command(cmd: usize, peer: Option<Key>, mons: &[Mon], history: &[state::Hi
         0 => return,
         CMD_PAIR => pair::start(),
         CMD_PAIR_CANCEL => pair::cancel(),
+        CMD_INVITE_OWN => make_invite(hwnd, Terms { kind: PeerKind::Own, lifetime_ms: 0 }),
+        i if (CMD_INVITE_PERSON..CMD_INVITE_PERSON + LIFETIMES.len()).contains(&i) => {
+            make_invite(hwnd, Terms { kind: PeerKind::Person, lifetime_ms: LIFETIMES[i - CMD_INVITE_PERSON].1 })
+        }
+        CMD_JOIN => {
+            if let Some(code) = dialogs::input_box("Enter an invite code", "The invite code from the other PC (like 7KQM-X3WD-9PLA-HN2T):", "", 40)
+                && !code.is_empty()
+            {
+                match invite::join(&code) {
+                    Ok(()) => peek(4),
+                    Err(e) => win::error("EdgeDrop - invite", &e),
+                }
+            }
+        }
+        CMD_INVITE_CANCEL => invite::cancel(),
+        CMD_INTERNET => {
+            let on = !st().cfg.internet;
+            set_cfg(|c| c.internet = on);
+            if on {
+                inet::start();
+                win::info(
+                    "EdgeDrop - reachable over the internet",
+                    "Your paired devices can now reach this PC from other networks:\n\n\
+                     \u{2022} EdgeDrop asks your router to forward a port to it (UPnP / NAT-PMP), and uses IPv6 where there is one.\n\
+                     \u{2022} It leaves a small note on the BitTorrent DHT for each paired device saying where this PC is. Only that device can find or read it; nobody else can tell what it is.\n\n\
+                     Files always go straight from PC to PC, encrypted. No server is involved, so at least one of the two PCs must be reachable (see this menu for how this one is doing).",
+                );
+            } else {
+                inet::stop();
+            }
+        }
+        i if (CMD_EXPIRE..CMD_EXPIRE + LIFETIMES.len()).contains(&i) => {
+            if let Some(k) = peer {
+                let ms = LIFETIMES[i - CMD_EXPIRE].1;
+                let mut g = st();
+                if let Some(p) = g.cfg.peer_mut(&k) {
+                    p.expires_at = if ms == 0 { 0 } else { now_ms() + ms };
+                }
+                g.save();
+                drop(g);
+                inet::poke();
+            }
+        }
         CMD_SEND_FILES => {
             if let Some(k) = peer {
                 let name = st().cfg.peer(&k).map(|p| p.label().to_string()).unwrap_or_default();
@@ -1693,11 +1827,13 @@ fn run_command(cmd: usize, peer: Option<Key>, mons: &[Mon], history: &[state::Hi
         }
         CMD_UNPAIR => {
             let Some(k) = peer else { return };
-            let name = st().cfg.peer(&k).map(|p| p.label().to_string()).unwrap_or_default();
-            if win::ask(
-                "EdgeDrop",
-                &format!("Unpair \u{201c}{name}\u{201d}?\n\nIt will no longer be able to send to or receive from your devices.\nYour other devices forget it the next time they connect to this one."),
-            ) {
+            let (name, own) = st().cfg.peer(&k).map(|p| (p.label().to_string(), p.is_own())).unwrap_or_default();
+            let what = if own {
+                "It will no longer be able to send to or receive from your devices.\nYour other devices forget it the next time they connect to this one."
+            } else {
+                "It will no longer be able to send to this PC or receive from it."
+            };
+            if win::ask("EdgeDrop", &format!("Unpair \u{201c}{name}\u{201d}?\n\n{what}")) {
                 {
                     let mut g = st();
                     if let Some(p) = g.cfg.peer_mut(&k) {
@@ -1723,6 +1859,32 @@ fn run_command(cmd: usize, peer: Option<Key>, mons: &[Mon], history: &[state::Hi
     }
     replace_if_moved();
     state::notify();
+}
+
+/// Open an invite, put its code on the clipboard and show it.
+fn make_invite(hwnd: HWND, terms: Terms) {
+    let code = invite::create(terms);
+    let _ = clip::set_text(hwnd, &code);
+    let what = match terms.kind {
+        PeerKind::Own => "That PC becomes one of your devices (it also learns about your other devices).".to_string(),
+        PeerKind::Person => {
+            let how_long = match terms.lifetime_ms {
+                0 => "until one of you unpairs".to_string(),
+                ms => format!("for {}", fmt_in(ms).trim_start_matches("in ")),
+            };
+            format!("That PC and this one can send each other files {how_long}. It never sees your other devices.")
+        }
+    };
+    win::info(
+        "EdgeDrop - invite",
+        &format!(
+            "Invite code (copied to the clipboard):\n\n\u{2003}\u{2003}{code}\n\n\
+             Give it to the other side: read it out on a call or paste it in a chat. On their PC: \u{22ef} \u{2192} Pair over the internet \u{2192} Enter an invite code.\n\n\
+             {what}\n\n\
+             The code works once, in the next 15 minutes, and only for someone who has it: give it only to the person you mean."
+        ),
+    );
+    peek(4);
 }
 
 fn quit() {
@@ -1937,7 +2099,7 @@ fn on_timer(id: usize) {
             invalidate();
         }
         T_PAIR => {
-            if !pair::active() {
+            if !pair::active() && invite::active().is_none() {
                 unsafe {
                     let _ = KillTimer(Some(hwnd), T_PAIR);
                 }
@@ -1968,7 +2130,7 @@ fn on_refresh() {
         if let Some(left) = flash_left {
             SetTimer(Some(hwnd), T_FLASH, left.as_millis() as u32 + 30, None);
         }
-        if pairing {
+        if pairing || invite::active().is_some() {
             SetTimer(Some(hwnd), T_PAIR, 1000, None);
         }
     }
@@ -2303,17 +2465,7 @@ mod tests {
     use crate::util::{generate_secret, hex, public_from_secret, random};
 
     fn peer(name: &str, k: &Key) -> Peer {
-        Peer {
-            pubkey: hex(k),
-            name: name.into(),
-            alias: None,
-            addr: Some("127.0.0.1".into()),
-            port: 1,
-            updated_at: 1,
-            removed: false,
-            last_seen: 0,
-            version: None,
-        }
+        Peer { pubkey: hex(k), name: name.into(), addr: Some("127.0.0.1".into()), port: 1, updated_at: 1, ..Default::default() }
     }
 
     fn init_once(home: &std::path::Path, peers: Vec<Peer>) {
@@ -2476,6 +2628,22 @@ mod tests {
             install_when_idle: false,
         });
         shot("4-update.png", 96, light, None, None);
+        {
+            let mut g = st();
+            g.update = Upd::Idle;
+            g.outgoing.clear();
+            g.incoming.clear();
+            g.cfg.peers[1].kind = PeerKind::Person;
+            g.cfg.peers[1].expires_at = now_ms() + 6 * 86_400_000 + 60_000;
+            g.cfg.peers[3].kind = PeerKind::Person;
+            g.cfg.peers[3].expires_at = now_ms() - 1000;
+        }
+        invite::preview_open(true);
+        shot("5-invite.png", 96, dark, None, None);
+        shot("6-expired-hover.png", 96, light, Some(Hit::Tile(3)), None);
+        invite::preview_open(false);
+        shot("7-joining.png", 96, dark, None, None);
+        invite::cancel();
         println!("previews in {}", out.display());
     }
 }

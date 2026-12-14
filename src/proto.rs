@@ -3,11 +3,14 @@
 //! Every TCP connection starts with one mode byte, then length-prefixed (u16 BE) Noise messages:
 //!   'S' session  — Noise_IK: the caller must already know our static key, and we only answer
 //!                  if its own static key belongs to a paired device. Anyone else gets silence.
-//!   'P' pairing  — Noise_XX, accepted only while the user has pairing mode switched on.
+//!   'P' pairing  — Noise_XX, accepted only while the user has pairing mode switched on, and
+//!                  only from the local network.
+//!   'I' invite   — Noise_XXpsk0 keyed with an invite code, accepted only while an invite is
+//!                  open. Without the code the very first message fails and nothing is answered.
 //! After the handshake, every message is an encrypted frame whose first byte is its type.
 
 use std::io::{Read, Write};
-use std::net::TcpStream;
+use std::net::{IpAddr, SocketAddr, TcpStream};
 
 use snow::{Builder, HandshakeState, TransportState};
 
@@ -15,7 +18,9 @@ use crate::util::{Key, R, err};
 
 pub const IK: &str = "Noise_IK_25519_ChaChaPoly_BLAKE2s";
 pub const XX: &str = "Noise_XX_25519_ChaChaPoly_BLAKE2s";
+pub const XX_PSK: &str = "Noise_XXpsk0_25519_ChaChaPoly_BLAKE2s";
 pub const PROLOGUE: &[u8] = b"edgedrop/1";
+pub const INVITE_PROLOGUE: &[u8] = b"edgedrop/1 invite";
 pub const MAX_MSG: usize = 65535;
 pub const MAX_PLAIN: usize = MAX_MSG - 16;
 /// File bytes per DATA frame (one byte goes to the type tag).
@@ -36,6 +41,7 @@ pub const M_PAIR_YES: u8 = 50;
 pub const M_PAIR_NO: u8 = 51;
 pub const M_UPD_GET: u8 = 60; // "send me your EdgeDrop build" (0.2+)
 pub const M_UPD_INFO: u8 = 61; // str version, u64 size, 32-byte SHA-256, str signature (hex, may be empty); then M_DATA..., M_DONE
+pub const M_INVITE: u8 = 70; // u8 role (1 inviter, 2 joiner), u8 kind (0 own, 1 person), u64 pairing lifetime ms (0 = forever), bytes hello
 
 /// Longest text sent as a clipboard message; longer text travels as a .txt file instead.
 pub const MAX_TEXT: usize = MAX_PLAIN - 1;
@@ -113,16 +119,25 @@ impl<'a> Rd<'a> {
     }
 }
 
-/// First payload of every handshake: who I am, where I listen and (0.2+) which version I run.
-/// Older versions stop reading after the name, so fields can be appended without breaking them.
+/// First payload of every handshake: who I am, where I listen, (0.2+) which version I run and
+/// (0.3+) where I can be reached from the internet plus the address I see the other side at.
+/// Older versions stop reading after the fields they know, so fields can be appended.
 pub struct Hello {
     pub port: u16,
     pub name: String,
     pub version: Option<String>,
+    pub addrs: Vec<SocketAddr>,
+    pub seen: Option<IpAddr>,
 }
 
+#[cfg(test)]
 pub fn hello_bytes(port: u16, name: &str) -> Vec<u8> {
-    W::new(1).u16(port).str(name).str(crate::util::VERSION).0
+    hello_with(port, name, &[], None)
+}
+
+pub fn hello_with(port: u16, name: &str, addrs: &[SocketAddr], seen: Option<IpAddr>) -> Vec<u8> {
+    let list = addrs.iter().take(8).map(|a| a.to_string()).collect::<Vec<_>>().join(" ");
+    W::new(1).u16(port).str(name).str(crate::util::VERSION).str(&list).str(&seen.map(|ip| ip.to_string()).unwrap_or_default()).0
 }
 
 pub fn parse_hello(b: &[u8]) -> R<Hello> {
@@ -132,7 +147,9 @@ pub fn parse_hello(b: &[u8]) -> R<Hello> {
     }
     let (port, name) = (r.u16()?, r.str()?);
     let version = r.str().ok().filter(|v| !v.is_empty() && v.len() <= 32 && v.chars().all(|c| c.is_ascii_graphic()));
-    Ok(Hello { port, name, version })
+    let addrs = r.str().map(|s| s.split_whitespace().take(8).filter_map(|a| a.parse().ok()).collect()).unwrap_or_default();
+    let seen = r.str().ok().and_then(|s| s.parse().ok());
+    Ok(Hello { port, name, version, addrs, seen })
 }
 
 // ---------- framing ----------
@@ -283,6 +300,39 @@ fn finish_pair(s: TcpStream, hs: HandshakeState, hello: Hello) -> R<Paired> {
     Ok(Paired { session: Session::new(s, ts), their_pk, hello, handshake_hash })
 }
 
+// ---------- invite handshake (Noise XXpsk0) ----------
+
+fn psk_builder<'a>(sk: &'a Key, psk: &'a Key) -> R<Builder<'a>> {
+    Builder::new(XX_PSK.parse().map_err(err)?)
+        .local_private_key(sk)
+        .map_err(err)?
+        .psk(0, psk)
+        .map_err(err)?
+        .prologue(INVITE_PROLOGUE)
+        .map_err(err)
+}
+
+/// Dial side of an invite. Returns the session and the other side's static key.
+pub fn invite_initiate(mut s: TcpStream, sk: &Key, psk: &Key) -> R<(Session, Key)> {
+    let mut hs = psk_builder(sk, psk)?.build_initiator().map_err(err)?;
+    hs_write(&mut s, &mut hs, b"I", &[])?;
+    hs_read(&mut s, &mut hs)?;
+    hs_write(&mut s, &mut hs, b"", &[])?;
+    let their: Key = hs.get_remote_static().ok_or("no static key")?.try_into().map_err(|_| "bad key")?;
+    Ok((Session::new(s, hs.into_transport_mode().map_err(err)?), their))
+}
+
+/// Listen side of an invite (mode byte 'I' already read). Someone without the code fails on
+/// the first message, before this side has sent anything.
+pub fn invite_respond(mut s: TcpStream, sk: &Key, psk: &Key) -> R<(Session, Key)> {
+    let mut hs = psk_builder(sk, psk)?.build_responder().map_err(err)?;
+    hs_read(&mut s, &mut hs)?;
+    hs_write(&mut s, &mut hs, b"", &[])?;
+    hs_read(&mut s, &mut hs)?;
+    let their: Key = hs.get_remote_static().ok_or("no static key")?.try_into().map_err(|_| "bad key")?;
+    Ok((Session::new(s, hs.into_transport_mode().map_err(err)?), their))
+}
+
 /// 6-digit comparison code both screens show. A man-in-the-middle ends up with two
 /// different handshakes, so the codes would not match.
 pub fn pairing_code(handshake_hash: &[u8]) -> String {
@@ -361,6 +411,50 @@ mod tests {
         let h = parse_hello(&new).unwrap();
         assert_eq!(h.version.as_deref(), Some(crate::util::VERSION));
         assert!(new.starts_with(&W::new(1).u16(9).str("New PC").0));
+        // 0.2 hellos (version, no addresses) still parse.
+        let v02 = W::new(1).u16(9).str("PC").str("0.2.0").0;
+        let h = parse_hello(&v02).unwrap();
+        assert!(h.addrs.is_empty() && h.seen.is_none());
+        // Addresses and the observed address round-trip.
+        let a: Vec<SocketAddr> = vec!["203.0.113.5:40000".parse().unwrap(), "[2001:db8::7]:47819".parse().unwrap()];
+        let h = parse_hello(&hello_with(9, "PC", &a, Some("198.51.100.9".parse().unwrap()))).unwrap();
+        assert_eq!(h.addrs, a);
+        assert_eq!(h.seen, Some("198.51.100.9".parse().unwrap()));
+    }
+
+    #[test]
+    fn invite_handshake_needs_the_code() {
+        let (ska, skb) = (generate_secret(), generate_secret());
+        let psk = [9u8; 32];
+        let (a, mut b) = pair_of_sockets();
+        let t = std::thread::spawn(move || {
+            let mut mode = [0u8];
+            b.read_exact(&mut mode).unwrap();
+            assert_eq!(&mode, b"I");
+            let (mut s, their) = invite_respond(b, &skb, &psk).unwrap();
+            let m = s.recv().unwrap().to_vec();
+            s.send(&m).unwrap();
+            their
+        });
+        let (mut s, their) = invite_initiate(a, &ska, &psk).unwrap();
+        assert_eq!(their, public_from_secret(&skb));
+        s.send(b"hi").unwrap();
+        assert_eq!(s.recv().unwrap(), b"hi");
+        assert_eq!(t.join().unwrap(), public_from_secret(&ska));
+
+        // Wrong code: the listener rejects the first message and closes without writing a byte.
+        let (mut a, mut b) = pair_of_sockets();
+        let t = std::thread::spawn(move || {
+            let mut mode = [0u8];
+            b.read_exact(&mut mode).unwrap();
+            assert!(invite_respond(b, &skb, &psk).is_err());
+        });
+        let mut hs = psk_builder(&ska, &[1u8; 32]).unwrap().build_initiator().unwrap();
+        hs_write(&mut a, &mut hs, b"I", &[]).unwrap();
+        t.join().unwrap();
+        let _ = a.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+        let mut buf = [0u8; 1];
+        assert_eq!(a.read(&mut buf).unwrap_or(0), 0, "listener sent nothing");
     }
 
     #[test]
